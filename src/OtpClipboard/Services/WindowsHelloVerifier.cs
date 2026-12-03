@@ -73,15 +73,22 @@ public sealed class WindowsHelloVerifier : IUnlockVerifier
             try
             {
                 var interop = UserConsentVerifier.As<IUserConsentVerifierInterop>();
-                using var marshaled = WinRT.MarshalString.CreateMarshaler(promptMessage);
-                IntPtr hstring = WinRT.MarshalString.GetAbi(marshaled);
-                Guid riid = IAsyncOperationConsentResultIid;
-                int hr = interop.RequestVerificationForWindowAsync(parentWindow, hstring, ref riid, out IntPtr asyncOpPtr);
-                if (hr >= 0 && asyncOpPtr != IntPtr.Zero)
+                WinRT.MarshalString marshaled = WinRT.MarshalString.CreateMarshaler(promptMessage);
+                try
                 {
-                    var op = WinRT.MarshalInterface<IAsyncOperation<UserConsentVerificationResult>>.FromAbi(asyncOpPtr);
-                    if (op is not null)
-                        return await op;
+                    IntPtr hstring = WinRT.MarshalString.GetAbi(marshaled);
+                    Guid riid = IAsyncOperationConsentResultIid;
+                    int hr = interop.RequestVerificationForWindowAsync(parentWindow, hstring, ref riid, out IntPtr asyncOpPtr);
+                    if (hr >= 0 && asyncOpPtr != IntPtr.Zero)
+                    {
+                        var op = WinRT.MarshalInterface<IAsyncOperation<UserConsentVerificationResult>>.FromAbi(asyncOpPtr);
+                        if (op is not null)
+                            return await op;
+                    }
+                }
+                finally
+                {
+                    WinRT.MarshalString.DisposeMarshaler(marshaled);
                 }
             }
             catch (Exception ex)

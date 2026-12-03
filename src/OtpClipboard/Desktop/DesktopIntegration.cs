@@ -246,7 +246,7 @@ internal sealed class DesktopIntegration : IDisposable
         }
         catch (Exception ex)
         {
-            Services.BackgroundWork.Report("Unlock verification code", ex);
+            BackgroundWork.Report("Unlock verification code", ex);
             unlocked = false;
         }
 
@@ -667,7 +667,7 @@ internal sealed class DesktopIntegration : IDisposable
                         if (pressed && Contains(client, x, y) && _pressedClose == Contains(CloseRect(client.Right), x, y))
                         {
                             if (_pressedClose) DismissCore();
-                            else if (_locked) Services.BackgroundWork.Run("Unlock verification code", TriggerUnlockAsync);
+                            else if (_locked) BackgroundWork.Run("Unlock verification code", TriggerUnlockAsync);
                             else FillCode();
                         }
                         return IntPtr.Zero;
