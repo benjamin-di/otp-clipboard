@@ -451,7 +451,7 @@ internal sealed class DesktopIntegration : IDisposable
             AppendMenu(menu, MF_SEPARATOR, UIntPtr.Zero, null);
 
             AppendMenu(menu, MF_STRING | (state.PhoneLinkOnly ? MF_CHECKED : 0),
-                new UIntPtr(CmdPhoneLinkOnly), "Phone Link Only");
+                new UIntPtr(CmdPhoneLinkOnly), "Phone Bridges Only");
             AppendMenu(menu, MF_STRING | (state.ShowPopup ? MF_CHECKED : 0),
                 new UIntPtr(CmdShowPopup), "Floating Paste Card");
             AppendMenu(menu, MF_STRING | (state.AutoClearClipboard ? MF_CHECKED : 0),

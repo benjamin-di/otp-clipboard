@@ -11,6 +11,10 @@ namespace OtpClipboard.Services;
 /// </summary>
 public sealed class AppPreferences
 {
+    /// <summary>
+    /// Restricts toast capture to supported phone bridges (Phone Link, Sefirah, KDE Connect).
+    /// Persisted under <c>PhoneLinkOnly</c> for backward compatibility with existing configs.
+    /// </summary>
     public bool PhoneLinkOnly { get; set; } = true;
     public bool ShowPopup { get; set; } = true;
     public bool AutoClearClipboard { get; set; } = true;

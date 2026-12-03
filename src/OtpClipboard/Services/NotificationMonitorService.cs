@@ -171,7 +171,7 @@ public sealed class NotificationMonitorService : IDisposable
             {
                 StartMonitoring();
                 LastStatusText = Preferences.PhoneLinkOnly
-                    ? "Listening (Phone Link)"
+                    ? "Listening (Phone Bridges)"
                     : "Listening (All Apps)";
             }
             else
@@ -710,13 +710,13 @@ public sealed class NotificationMonitorService : IDisposable
         string appId = notification.AppInfo?.AppUserModelId ?? string.Empty;
         string family = notification.AppInfo?.PackageFamilyName ?? string.Empty;
 
-        bool phoneLink = NotificationSource.IsPhoneLink(family, appId);
-        if (Preferences.PhoneLinkOnly && !phoneLink)
+        string? bridge = NotificationSource.MatchPhoneBridge(family, appId);
+        if (Preferences.PhoneLinkOnly && bridge is null)
             return null;
 
         string body = ReadText(notification);
         string? code = OtpParser.Extract(body);
-        return code is null ? null : new NotificationCode(code, notification.CreationTime, phoneLink ? "Phone Link" : "Windows");
+        return code is null ? null : new NotificationCode(code, notification.CreationTime, bridge ?? "Windows");
     }
 
     private async Task TryCopyAutomaticCodeAsync(MonitoringSession session, NotificationCode candidate, bool showPopup, long eventAt, string trigger)
