@@ -15,7 +15,6 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="OtpClipboard.Windows.Tests" />
-    <FrameworkReference Include="Microsoft.WindowsDesktop.App.WPF" />
     <ProjectReference Include="..\OtpClipboard.Core\OtpClipboard.Core.csproj" />
   </ItemGroup>
 

@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Text.Json;
 using OtpClipboard.Services;
 using Xunit;
 
@@ -27,22 +26,81 @@ public class PreferenceStorageTests
     }
 
     [Fact]
-    public async Task OnlyThreeBooleanPreferencesReachDisk()
+    public async Task OnlyThreeBooleanPreferencesReachDiskAndRoundTrip()
     {
         var dir = Directory.CreateTempSubdirectory();
         try
         {
             string path = Path.Combine(dir.FullName, AppPreferences.FileName);
-            var preferences = new AppPreferences { ShowPopup = false };
+            var preferences = new AppPreferences
+            {
+                PhoneLinkOnly = true,
+                ShowPopup = false,
+                AutoClearClipboard = false,
+            };
             await preferences.SaveAsync(path);
             Assert.Equal(path, Assert.Single(Directory.GetFiles(dir.FullName)));
-            using var document = JsonDocument.Parse(await File.ReadAllTextAsync(path));
-            var fields = document.RootElement.EnumerateObject().ToDictionary(p => p.Name, p => p.Value.GetBoolean());
-            Assert.Equal(3, fields.Count);
-            Assert.True(fields["PhoneLinkOnly"]);
-            Assert.False(fields["ShowPopup"]);
-            Assert.True(fields["AutoClearClipboard"]);
+
+            string[] lines = (await File.ReadAllTextAsync(path))
+                .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            Assert.Equal(3, lines.Length);
+            Assert.Contains("PhoneLinkOnly=true", lines);
+            Assert.Contains("ShowPopup=false", lines);
+            Assert.Contains("AutoClearClipboard=false", lines);
+
+            var reloaded = await AppPreferences.LoadAsync(path);
+            Assert.True(reloaded.PhoneLinkOnly);
+            Assert.False(reloaded.ShowPopup);
+            Assert.False(reloaded.AutoClearClipboard);
         }
         finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task LegacyPreferencesJsonMigratesOnceToKeyValueConfig()
+    {
+        var dir = Directory.CreateTempSubdirectory();
+        try
+        {
+            string legacyPath = Path.Combine(dir.FullName, AppPreferences.LegacyFileName);
+            string cfgPath = Path.Combine(dir.FullName, AppPreferences.FileName);
+            await File.WriteAllTextAsync(legacyPath, """
+                {
+                  "PhoneLinkOnly": false,
+                  "ShowPopup": true,
+                  "AutoClearClipboard": false
+                }
+                """);
+
+            var migrated = await AppPreferences.LoadAsync(cfgPath);
+            Assert.False(migrated.PhoneLinkOnly);
+            Assert.True(migrated.ShowPopup);
+            Assert.False(migrated.AutoClearClipboard);
+            Assert.True(File.Exists(cfgPath));
+
+            // Subsequent load reads preferences.cfg rather than legacy JSON.
+            await File.WriteAllTextAsync(legacyPath, """{ "PhoneLinkOnly": true }""");
+            var reloaded = await AppPreferences.LoadAsync(cfgPath);
+            Assert.False(reloaded.PhoneLinkOnly);
+            Assert.True(reloaded.ShowPopup);
+            Assert.False(reloaded.AutoClearClipboard);
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public void ParseKeyValueHandlesCommentsWhitespaceAndUnknownKeys()
+    {
+        var parsed = AppPreferences.ParseKeyValue("""
+            # comment line
+            PhoneLinkOnly = false
+            UnknownKey = true
+            ShowPopup = invalid
+            AutoClearClipboard=false
+            """);
+
+        Assert.False(parsed.PhoneLinkOnly);
+        Assert.True(parsed.ShowPopup); // invalid value keeps default
+        Assert.False(parsed.AutoClearClipboard);
     }
 }

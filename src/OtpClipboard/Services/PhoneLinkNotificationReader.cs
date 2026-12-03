@@ -2,7 +2,6 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Windows.Automation;
 using Microsoft.Win32.SafeHandles;
 using OtpClipboard.Core;
 using OtpClipboard.Desktop;
@@ -10,7 +9,7 @@ using OtpClipboard.Desktop;
 namespace OtpClipboard.Services;
 
 /// <summary>
-/// Fast cached UIA reader and StructureChanged event watcher for Phone Link's NotificationsList.
+/// Fast cached native COM UIA3 reader and StructureChanged event watcher for Phone Link's NotificationsList.
 /// All UIA operations run on MTA worker threads and never navigate, focus, or modify Phone Link.
 /// </summary>
 internal sealed class PhoneLinkNotificationReader : IDisposable
@@ -23,12 +22,13 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
     internal static readonly TimeSpan ReattachInterval = TimeSpan.FromSeconds(10);
 
     private readonly object _stateLock = new();
-    private AutomationElement? _cachedList;
+    private readonly Lazy<IUIAutomation> _uia = new(Uia3.Create, LazyThreadSafetyMode.ExecutionAndPublication);
+    private IUIAutomationElement? _cachedList;
     private int _cachedProcessId;
     private IntPtr _cachedWindowHandle;
     private Process? _watchedProcess;
-    private AutomationElement? _subscribedElement;
-    private StructureChangedEventHandler? _structureHandler;
+    private IUIAutomationElement? _subscribedElement;
+    private IUIAutomationStructureChangedEventHandler? _structureHandler;
     private Action<long>? _onStructureChanged;
     private Action? _onAttached;
     private Timer? _reattachTimer;
@@ -39,6 +39,13 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetPackageFamilyName(SafeProcessHandle process, ref uint length, StringBuilder family);
+
+    private sealed class StructureChangedSink(PhoneLinkNotificationReader owner, long generation)
+        : IUIAutomationStructureChangedEventHandler
+    {
+        public void HandleStructureChangedEvent(IntPtr sender, UiaStructureChangeType changeType, IntPtr runtimeId)
+            => owner.OnStructureChanged(generation, changeType);
+    }
 
     internal bool IsAttached
     {
@@ -70,8 +77,8 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
 
     internal void StopWatching()
     {
-        AutomationElement? subscribed;
-        StructureChangedEventHandler? handler;
+        IUIAutomationElement? subscribed;
+        IUIAutomationStructureChangedEventHandler? handler;
         Process? watchedProcess;
 
         lock (_stateLock)
@@ -117,7 +124,7 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
 
             try
             {
-                var cards = ReadTopCards(resolved.Value.Element, maxCards);
+                var cards = ReadTopCards(_uia.Value, resolved.Value.Element, maxCards);
                 EnsureSubscribedIfMonitoring(resolved.Value.Element, resolved.Value.ProcessId, resolved.Value.WindowHandle);
                 return cards;
             }
@@ -133,17 +140,17 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
     internal static bool ShouldInvalidateCache(int cachedPid, IntPtr cachedHwnd, int currentPid, IntPtr currentHwnd) =>
         cachedPid <= 0 || cachedHwnd == IntPtr.Zero || cachedPid != currentPid || cachedHwnd != currentHwnd;
 
-    internal static bool IsRelevantStructureChange(StructureChangeType changeType) =>
-        changeType is StructureChangeType.ChildAdded
-            or StructureChangeType.ChildrenBulkAdded
-            or StructureChangeType.ChildrenInvalidated
-            or StructureChangeType.ChildrenReordered;
+    internal static bool IsRelevantStructureChange(UiaStructureChangeType changeType) =>
+        changeType is UiaStructureChangeType.ChildAdded
+            or UiaStructureChangeType.ChildrenBulkAdded
+            or UiaStructureChangeType.ChildrenInvalidated
+            or UiaStructureChangeType.ChildrenReordered;
 
-    internal static bool IsNotificationCard(ControlType? controlType, string? className, string? automationId)
+    internal static bool IsNotificationCard(int controlTypeId, string? className, string? automationId)
     {
         if (string.Equals(className, CardClassName, StringComparison.Ordinal))
-            return controlType is null || controlType == ControlType.ListItem;
-        if (controlType == ControlType.ListItem &&
+            return controlTypeId == 0 || controlTypeId == UiaControlTypeIds.ListItem;
+        if (controlTypeId == UiaControlTypeIds.ListItem &&
             !string.IsNullOrEmpty(automationId) &&
             automationId.Contains("Notification", StringComparison.OrdinalIgnoreCase))
             return true;
@@ -179,9 +186,9 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
         return rows;
     }
 
-    private (AutomationElement Element, int ProcessId, IntPtr WindowHandle)? GetOrResolveNotificationsList()
+    private (IUIAutomationElement Element, int ProcessId, IntPtr WindowHandle)? GetOrResolveNotificationsList()
     {
-        AutomationElement? cached;
+        IUIAutomationElement? cached;
         int cachedPid;
         IntPtr cachedHwnd;
         lock (_stateLock)
@@ -195,7 +202,7 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
         if (cached is not null && IsCachedWindowValid(cachedPid, cachedHwnd))
             return (cached, cachedPid, cachedHwnd);
 
-        var resolved = ResolveNotificationsList();
+        var resolved = ResolveNotificationsList(_uia.Value);
         if (resolved is null) return null;
 
         lock (_stateLock)
@@ -217,63 +224,83 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
         return windowPid == (uint)cachedPid;
     }
 
-    private static (AutomationElement Element, int ProcessId, IntPtr WindowHandle)? ResolveNotificationsList()
+    private static (IUIAutomationElement Element, int ProcessId, IntPtr WindowHandle)? ResolveNotificationsList(IUIAutomation uia)
     {
-        var listOrHostCondition = new OrCondition(
-            new PropertyCondition(AutomationElement.AutomationIdProperty, NotificationsListAutomationId),
-            new PropertyCondition(AutomationElement.AutomationIdProperty, NotificationsListScrollHostAutomationId));
-        var listCondition = new PropertyCondition(AutomationElement.AutomationIdProperty, NotificationsListAutomationId);
+        IUIAutomationCondition? listCondition = null;
+        IUIAutomationCondition? scrollHostCondition = null;
+        IUIAutomationCondition? listOrHostCondition = null;
 
-        foreach (Process process in Process.GetProcessesByName("PhoneExperienceHost"))
+        try
         {
-            using (process)
+            listCondition = uia.CreatePropertyCondition(UiaPropertyIds.AutomationId, NotificationsListAutomationId);
+            scrollHostCondition = uia.CreatePropertyCondition(UiaPropertyIds.AutomationId, NotificationsListScrollHostAutomationId);
+            listOrHostCondition = uia.CreateOrCondition(listCondition, scrollHostCondition);
+
+            foreach (Process process in Process.GetProcessesByName("PhoneExperienceHost"))
             {
-                try
+                using (process)
                 {
-                    uint size = 128;
-                    var family = new StringBuilder((int)size);
-                    if (GetPackageFamilyName(process.SafeHandle, ref size, family) != 0 ||
-                        family.ToString() != NotificationSource.PhoneLinkPackageFamilyName)
+                    try
                     {
-                        continue;
-                    }
-
-                    // Process.MainWindowHandle returns 0 when Phone Link is minimized or cloaked.
-                    // Enumerate all top-level windows for the process as a fallback.
-                    foreach (IntPtr hwnd in EnumerateProcessWindows(process))
-                    {
-                        try
+                        uint size = 128;
+                        var family = new StringBuilder((int)size);
+                        if (GetPackageFamilyName(process.SafeHandle, ref size, family) != 0 ||
+                            family.ToString() != NotificationSource.PhoneLinkPackageFamilyName)
                         {
-                            var root = AutomationElement.FromHandle(hwnd);
-                            if (root.Current.ProcessId != process.Id) continue;
+                            continue;
+                        }
 
-                            var match = root.FindFirst(TreeScope.Descendants, listOrHostCondition);
-                            if (match is null) continue;
-
-                            // Prefer the inner NotificationsList when NotificationsListScrollHost was matched first.
-                            if (string.Equals(match.Current.AutomationId, NotificationsListScrollHostAutomationId, StringComparison.Ordinal))
+                        // Process.MainWindowHandle returns 0 when Phone Link is minimized or cloaked.
+                        // Enumerate all top-level windows for the process as a fallback.
+                        foreach (IntPtr hwnd in EnumerateProcessWindows(process))
+                        {
+                            IUIAutomationElement? root = null;
+                            try
                             {
-                                var innerList = match.FindFirst(TreeScope.Descendants, listCondition);
-                                if (innerList is not null)
-                                    match = innerList;
-                            }
+                                root = uia.ElementFromHandle(hwnd);
+                                if (root is null || root.CurrentProcessId != process.Id) continue;
 
-                            return (match, process.Id, hwnd);
-                        }
-                        catch (Exception ex) when (IsTransientUiaException(ex))
-                        {
-                            // Try next top-level window for this process.
+                                var match = root.FindFirst(UiaTreeScope.Descendants, listOrHostCondition);
+                                if (match is null) continue;
+
+                                // Prefer the inner NotificationsList when NotificationsListScrollHost was matched first.
+                                if (string.Equals(match.CurrentAutomationId, NotificationsListScrollHostAutomationId, StringComparison.Ordinal))
+                                {
+                                    var innerList = match.FindFirst(UiaTreeScope.Descendants, listCondition);
+                                    if (innerList is not null)
+                                    {
+                                        Uia3.Release(match);
+                                        match = innerList;
+                                    }
+                                }
+
+                                return (match, process.Id, hwnd);
+                            }
+                            catch (Exception ex) when (IsTransientUiaException(ex))
+                            {
+                                // Try next top-level window for this process.
+                            }
+                            finally
+                            {
+                                Uia3.Release(root);
+                            }
                         }
                     }
-                }
-                catch (Exception ex) when (IsTransientUiaException(ex))
-                {
-                    return null;
+                    catch (Exception ex) when (IsTransientUiaException(ex))
+                    {
+                        return null;
+                    }
                 }
             }
-        }
 
-        return null;
+            return null;
+        }
+        finally
+        {
+            Uia3.Release(listOrHostCondition);
+            Uia3.Release(scrollHostCondition);
+            Uia3.Release(listCondition);
+        }
     }
 
     internal static bool IsPhoneLinkProcessRunning()
@@ -304,121 +331,231 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
         return handles;
     }
 
-    private static List<string> ReadTopCards(AutomationElement listElement, int maxCards)
+    private static List<string> ReadTopCards(IUIAutomation uia, IUIAutomationElement listElement, int maxCards)
     {
-        var walkCache = CreateCardCacheRequest(TreeScope.Element | TreeScope.Children);
+        IUIAutomationCacheRequest? walkCache = null;
+        IUIAutomationTreeWalker? walker = null;
+        IUIAutomationElement? node = null;
         var rows = new List<string>(maxCards);
-        var walker = TreeWalker.ControlViewWalker;
-        int maxSiblings = Math.Max(maxCards * 8, 20);
-        int visited = 0;
 
-        AutomationElement? node = walker.GetFirstChild(listElement, walkCache);
-        for (; node is not null && visited < maxSiblings && rows.Count < maxCards; visited++)
+        try
         {
-            if (IsNotificationCard(node.Cached.ControlType, node.Cached.ClassName, node.Cached.AutomationId))
-            {
-                string? label = ExtractCardLabel(node);
-                if (label is not null)
-                    rows.Add(label);
-            }
-            else
-            {
-                // Support grouped or wrapped notification containers without extra IPC.
-                AutomationElementCollection children = node.CachedChildren;
-                for (int i = 0; i < children.Count && rows.Count < maxCards; i++)
-                {
-                    var child = children[i];
-                    if (!IsNotificationCard(child.Cached.ControlType, child.Cached.ClassName, child.Cached.AutomationId))
-                        continue;
+            walkCache = CreateCardCacheRequest(uia, UiaTreeScope.Element | UiaTreeScope.Children);
+            walker = uia.ControlViewWalker;
+            int maxSiblings = Math.Max(maxCards * 8, 20);
+            int visited = 0;
 
-                    string? label = ExtractCardLabel(child);
+            node = walker.GetFirstChildElementBuildCache(listElement, walkCache);
+            for (; node is not null && visited < maxSiblings && rows.Count < maxCards; visited++)
+            {
+                if (IsNotificationCard(node.CachedControlType, node.CachedClassName, node.CachedAutomationId))
+                {
+                    string? label = ExtractCardLabel(uia, node);
                     if (label is not null)
                         rows.Add(label);
                 }
+                else
+                {
+                    // Support grouped or wrapped notification containers without extra IPC.
+                    IUIAutomationElementArray? children = null;
+                    try
+                    {
+                        children = node.GetCachedChildren();
+                        if (children is not null)
+                        {
+                            int count = children.Length;
+                            for (int i = 0; i < count && rows.Count < maxCards; i++)
+                            {
+                                IUIAutomationElement? child = null;
+                                try
+                                {
+                                    child = children.GetElement(i);
+                                    if (!IsNotificationCard(child.CachedControlType, child.CachedClassName, child.CachedAutomationId))
+                                        continue;
+
+                                    string? label = ExtractCardLabel(uia, child);
+                                    if (label is not null)
+                                        rows.Add(label);
+                                }
+                                finally
+                                {
+                                    Uia3.Release(child);
+                                }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        Uia3.Release(children);
+                    }
+                }
+
+                if (rows.Count >= maxCards) break;
+                IUIAutomationElement? next = walker.GetNextSiblingElementBuildCache(node, walkCache);
+                Uia3.Release(node);
+                node = next;
             }
 
-            if (rows.Count >= maxCards) break;
-            node = walker.GetNextSibling(node, walkCache);
-        }
-
-        // Safety net only if the container has nested wrapper elements deeper than 2 levels.
-        if (rows.Count == 0 && visited > 0)
-        {
-            var fallbackCache = new CacheRequest { AutomationElementMode = AutomationElementMode.None };
-            fallbackCache.Add(AutomationElement.NameProperty);
-            using (fallbackCache.Activate())
+            // Safety net only if the container has nested wrapper elements deeper than 2 levels.
+            if (rows.Count == 0 && visited > 0)
             {
-                var cards = listElement.FindAll(TreeScope.Descendants, new AndCondition(
-                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem),
-                    new PropertyCondition(AutomationElement.ClassNameProperty, CardClassName)));
-                for (int i = 0; i < cards.Count && rows.Count < maxCards; i++)
+                IUIAutomationCacheRequest? fallbackCache = null;
+                IUIAutomationCondition? controlTypeCond = null;
+                IUIAutomationCondition? classNameCond = null;
+                IUIAutomationCondition? andCond = null;
+                IUIAutomationElementArray? cards = null;
+                try
                 {
-                    string? label = BuildCardLabel(cards[i].Cached.Name, null);
-                    if (label is not null)
-                        rows.Add(label);
+                    fallbackCache = uia.CreateCacheRequest();
+                    fallbackCache.AutomationElementMode = UiaAutomationElementMode.None;
+                    fallbackCache.AddProperty(UiaPropertyIds.Name);
+
+                    controlTypeCond = uia.CreatePropertyCondition(UiaPropertyIds.ControlType, UiaControlTypeIds.ListItem);
+                    classNameCond = uia.CreatePropertyCondition(UiaPropertyIds.ClassName, CardClassName);
+                    andCond = uia.CreateAndCondition(controlTypeCond, classNameCond);
+
+                    cards = listElement.FindAllBuildCache(UiaTreeScope.Descendants, andCond, fallbackCache);
+                    if (cards is not null)
+                    {
+                        int count = cards.Length;
+                        for (int i = 0; i < count && rows.Count < maxCards; i++)
+                        {
+                            IUIAutomationElement? card = null;
+                            try
+                            {
+                                card = cards.GetElement(i);
+                                string? label = BuildCardLabel(card.CachedName, null);
+                                if (label is not null)
+                                    rows.Add(label);
+                            }
+                            finally
+                            {
+                                Uia3.Release(card);
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    Uia3.Release(cards);
+                    Uia3.Release(andCond);
+                    Uia3.Release(classNameCond);
+                    Uia3.Release(controlTypeCond);
+                    Uia3.Release(fallbackCache);
                 }
             }
-        }
 
-        return rows;
+            return rows;
+        }
+        finally
+        {
+            Uia3.Release(node);
+            Uia3.Release(walker);
+            Uia3.Release(walkCache);
+        }
     }
 
-    private static string? ExtractCardLabel(AutomationElement card)
+    private static string? ExtractCardLabel(IUIAutomation uia, IUIAutomationElement card)
     {
-        string? direct = BuildCardLabel(card.Cached.Name, null);
+        string? direct = BuildCardLabel(card.CachedName, null);
         if (direct is not null) return direct;
 
         // Fall back to direct cached Text children (0 extra IPC when populated).
         List<string?>? childTexts = null;
+        IUIAutomationElementArray? children = null;
         try
         {
-            AutomationElementCollection children = card.CachedChildren;
-            for (int i = 0; i < children.Count; i++)
+            children = card.GetCachedChildren();
+            if (children is not null)
             {
-                var child = children[i];
-                if (child.Cached.ControlType == ControlType.Text)
-                    (childTexts ??= []).Add(child.Cached.Name);
+                int count = children.Length;
+                for (int i = 0; i < count; i++)
+                {
+                    IUIAutomationElement? child = null;
+                    try
+                    {
+                        child = children.GetElement(i);
+                        if (child.CachedControlType == UiaControlTypeIds.Text)
+                            (childTexts ??= []).Add(child.CachedName);
+                    }
+                    finally
+                    {
+                        Uia3.Release(child);
+                    }
+                }
             }
         }
-        catch (InvalidOperationException) { }
+        catch (Exception ex) when (ex is InvalidOperationException or COMException) { }
+        finally
+        {
+            Uia3.Release(children);
+        }
 
         string? fromChildren = BuildCardLabel(null, childTexts);
         if (fromChildren is not null) return fromChildren;
 
         // Targeted subtree cache fetch for this single card only when direct children had no text.
-        var subtreeCache = CreateCardCacheRequest(TreeScope.Element | TreeScope.Subtree, AutomationElementMode.None);
-        var refreshed = card.GetUpdatedCache(subtreeCache);
-        List<string?>? nestedTexts = null;
-        CollectCachedTextNames(refreshed, ref nestedTexts);
-        return BuildCardLabel(refreshed.Cached.Name, nestedTexts);
-    }
-
-    private static void CollectCachedTextNames(AutomationElement element, ref List<string?>? texts)
-    {
-        AutomationElementCollection children;
-        try { children = element.CachedChildren; }
-        catch (InvalidOperationException) { return; }
-
-        for (int i = 0; i < children.Count; i++)
+        IUIAutomationCacheRequest? subtreeCache = null;
+        IUIAutomationElement? refreshed = null;
+        try
         {
-            var child = children[i];
-            if (child.Cached.ControlType == ControlType.Text)
-                (texts ??= []).Add(child.Cached.Name);
-            CollectCachedTextNames(child, ref texts);
+            subtreeCache = CreateCardCacheRequest(uia, UiaTreeScope.Element | UiaTreeScope.Subtree, UiaAutomationElementMode.None);
+            refreshed = card.BuildUpdatedCache(subtreeCache);
+            List<string?>? nestedTexts = null;
+            CollectCachedTextNames(refreshed, ref nestedTexts);
+            return BuildCardLabel(refreshed.CachedName, nestedTexts);
+        }
+        finally
+        {
+            Uia3.Release(refreshed);
+            Uia3.Release(subtreeCache);
         }
     }
 
-    private static CacheRequest CreateCardCacheRequest(TreeScope scope, AutomationElementMode mode = AutomationElementMode.Full)
+    private static void CollectCachedTextNames(IUIAutomationElement element, ref List<string?>? texts)
     {
-        var cache = new CacheRequest
+        IUIAutomationElementArray? children = null;
+        try
         {
-            AutomationElementMode = mode,
-            TreeScope = scope,
-        };
-        cache.Add(AutomationElement.AutomationIdProperty);
-        cache.Add(AutomationElement.NameProperty);
-        cache.Add(AutomationElement.ControlTypeProperty);
-        cache.Add(AutomationElement.ClassNameProperty);
+            children = element.GetCachedChildren();
+            if (children is null) return;
+
+            int count = children.Length;
+            for (int i = 0; i < count; i++)
+            {
+                IUIAutomationElement? child = null;
+                try
+                {
+                    child = children.GetElement(i);
+                    if (child.CachedControlType == UiaControlTypeIds.Text)
+                        (texts ??= []).Add(child.CachedName);
+                    CollectCachedTextNames(child, ref texts);
+                }
+                finally
+                {
+                    Uia3.Release(child);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or COMException) { }
+        finally
+        {
+            Uia3.Release(children);
+        }
+    }
+
+    private static IUIAutomationCacheRequest CreateCardCacheRequest(
+        IUIAutomation uia,
+        UiaTreeScope scope,
+        UiaAutomationElementMode mode = UiaAutomationElementMode.Full)
+    {
+        var cache = uia.CreateCacheRequest();
+        cache.AutomationElementMode = mode;
+        cache.TreeScope = scope;
+        cache.AddProperty(UiaPropertyIds.AutomationId);
+        cache.AddProperty(UiaPropertyIds.Name);
+        cache.AddProperty(UiaPropertyIds.ControlType);
+        cache.AddProperty(UiaPropertyIds.ClassName);
         return cache;
     }
 
@@ -453,7 +590,7 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
         Action? onAttached = null;
         try
         {
-            var resolved = ResolveNotificationsList();
+            var resolved = ResolveNotificationsList(_uia.Value);
             if (resolved is not null)
             {
                 attached = TrySubscribeToElement(resolved.Value.Element, resolved.Value.ProcessId, resolved.Value.WindowHandle, generation, out onAttached);
@@ -483,7 +620,7 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
             onAttached?.Invoke();
     }
 
-    private void EnsureSubscribedIfMonitoring(AutomationElement element, int pid, IntPtr hwnd)
+    private void EnsureSubscribedIfMonitoring(IUIAutomationElement element, int pid, IntPtr hwnd)
     {
         long generation;
         lock (_stateLock)
@@ -499,26 +636,26 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
     }
 
     private bool TrySubscribeToElement(
-        AutomationElement element,
+        IUIAutomationElement element,
         int pid,
         IntPtr hwnd,
         long generation,
         out Action? onAttached)
     {
         onAttached = null;
-        StructureChangedEventHandler handler = (_, args) => OnStructureChanged(generation, args);
+        var handler = new StructureChangedSink(this, generation);
 
         try
         {
-            Automation.AddStructureChangedEventHandler(element, TreeScope.Subtree, handler);
+            _uia.Value.AddStructureChangedEventHandler(element, UiaTreeScope.Subtree, null, handler);
         }
         catch (Exception ex) when (IsTransientUiaException(ex))
         {
             return false;
         }
 
-        AutomationElement? oldSubscribed = null;
-        StructureChangedEventHandler? oldHandler = null;
+        IUIAutomationElement? oldSubscribed = null;
+        IUIAutomationStructureChangedEventHandler? oldHandler = null;
         Process? oldProcess = null;
         Process? newProcess = TryTrackProcessExit(pid, generation);
 
@@ -577,8 +714,8 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
 
     private void OnPhoneLinkExited(int pid, long generation)
     {
-        AutomationElement? subscribed = null;
-        StructureChangedEventHandler? handler = null;
+        IUIAutomationElement? subscribed = null;
+        IUIAutomationStructureChangedEventHandler? handler = null;
         Process? watchedProcess = null;
 
         lock (_stateLock)
@@ -605,9 +742,9 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
         RemoveHandlerInBackground(subscribed, handler);
     }
 
-    private void OnStructureChanged(long generation, StructureChangedEventArgs args)
+    private void OnStructureChanged(long generation, UiaStructureChangeType changeType)
     {
-        if (!IsRelevantStructureChange(args.StructureChangeType))
+        if (!IsRelevantStructureChange(changeType))
             return;
 
         Action<long>? callback;
@@ -624,8 +761,8 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
 
     private void InvalidateCacheAndReattachIfMonitoring()
     {
-        AutomationElement? subscribed;
-        StructureChangedEventHandler? handler;
+        IUIAutomationElement? subscribed;
+        IUIAutomationStructureChangedEventHandler? handler;
         Process? watchedProcess;
         bool shouldScheduleReattach;
 
@@ -663,22 +800,28 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
         try { process.Dispose(); } catch { }
     }
 
-    private static void RemoveHandlerInBackground(AutomationElement? element, StructureChangedEventHandler? handler)
+    private void RemoveHandlerInBackground(IUIAutomationElement? element, IUIAutomationStructureChangedEventHandler? handler)
     {
-        if (element is null || handler is null) return;
-        _ = Task.Run(() => RemoveHandlerQuietly(element, handler));
+        if (element is null || handler is null || !_uia.IsValueCreated) return;
+        var uia = _uia.Value;
+        _ = Task.Run(() => RemoveHandlerQuietly(uia, element, handler));
     }
 
-    private static void RemoveHandlerQuietly(AutomationElement element, StructureChangedEventHandler handler)
+    private void RemoveHandlerQuietly(IUIAutomationElement element, IUIAutomationStructureChangedEventHandler handler)
     {
-        try { Automation.RemoveStructureChangedEventHandler(element, handler); }
+        if (!_uia.IsValueCreated) return;
+        RemoveHandlerQuietly(_uia.Value, element, handler);
+    }
+
+    private static void RemoveHandlerQuietly(IUIAutomation uia, IUIAutomationElement element, IUIAutomationStructureChangedEventHandler handler)
+    {
+        try { uia.RemoveStructureChangedEventHandler(element, handler); }
         catch { }
     }
 
     private static bool IsTransientUiaException(Exception ex) =>
         ex is InvalidOperationException
             or COMException
-            or ElementNotAvailableException
             or Win32Exception
             or UnauthorizedAccessException
             or ArgumentException;

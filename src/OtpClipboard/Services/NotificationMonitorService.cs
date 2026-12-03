@@ -17,7 +17,7 @@ public sealed class NotificationMonitorService : IDisposable
     private const int PendingCapacity = 200;
     internal static readonly TimeSpan FallbackDebounceDelay = TimeSpan.FromMilliseconds(25);
     internal static readonly TimeSpan UiaDebounceDelay = TimeSpan.FromMilliseconds(15);
-    internal static readonly TimeSpan UiaPollFastInterval = TimeSpan.FromMilliseconds(300);
+    internal static readonly TimeSpan UiaPollFastInterval = TimeSpan.FromMilliseconds(1000);
     internal static readonly TimeSpan UiaPollBackoffInterval = TimeSpan.FromSeconds(2);
     internal static readonly TimeSpan UiaPollErrorBackoffThreshold = TimeSpan.FromSeconds(5);
 

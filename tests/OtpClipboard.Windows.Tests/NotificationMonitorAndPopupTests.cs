@@ -139,10 +139,10 @@ public class NotificationMonitorAndPopupTests
     }
 
     [Fact]
-    public void ComputePollIntervalUsesFast300MsAndBacksOffTo2Seconds()
+    public void ComputePollIntervalUsesFast1000MsAndBacksOffTo2Seconds()
     {
         Assert.Equal(
-            TimeSpan.FromMilliseconds(300),
+            TimeSpan.FromMilliseconds(1000),
             NotificationMonitorService.ComputePollInterval(readSucceeded: true, phoneLinkRunning: true, TimeSpan.Zero));
 
         Assert.Equal(
@@ -150,7 +150,7 @@ public class NotificationMonitorAndPopupTests
             NotificationMonitorService.ComputePollInterval(readSucceeded: false, phoneLinkRunning: false, TimeSpan.Zero));
 
         Assert.Equal(
-            TimeSpan.FromMilliseconds(300),
+            TimeSpan.FromMilliseconds(1000),
             NotificationMonitorService.ComputePollInterval(readSucceeded: false, phoneLinkRunning: true, TimeSpan.FromSeconds(2)));
 
         Assert.Equal(
@@ -158,7 +158,7 @@ public class NotificationMonitorAndPopupTests
             NotificationMonitorService.ComputePollInterval(readSucceeded: false, phoneLinkRunning: true, TimeSpan.FromSeconds(5)));
 
         Assert.Equal(
-            TimeSpan.FromMilliseconds(300),
+            TimeSpan.FromMilliseconds(1000),
             NotificationMonitorService.ComputePollInterval(readSucceeded: true, phoneLinkRunning: true, TimeSpan.FromSeconds(10)));
     }
 
@@ -167,7 +167,7 @@ public class NotificationMonitorAndPopupTests
     {
         Assert.True(NotificationMonitorService.UiaDebounceDelay <= TimeSpan.FromMilliseconds(15));
         Assert.True(NotificationMonitorService.FallbackDebounceDelay <= TimeSpan.FromMilliseconds(25));
-        Assert.Equal(TimeSpan.FromMilliseconds(300), NotificationMonitorService.UiaPollFastInterval);
+        Assert.Equal(TimeSpan.FromMilliseconds(1000), NotificationMonitorService.UiaPollFastInterval);
         Assert.Equal(TimeSpan.FromSeconds(2), NotificationMonitorService.UiaPollBackoffInterval);
         Assert.Equal(3, PhoneLinkNotificationReader.FastPollMaxCards);
     }
