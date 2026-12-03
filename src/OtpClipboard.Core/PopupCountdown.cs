@@ -30,4 +30,12 @@ public sealed class PopupCountdown(TimeProvider clock)
         8 => code.Insert(4, " "),
         _ => code,
     };
+
+    public static string FormatMasked(int length) => length switch
+    {
+        6 => "\u2022\u2022\u2022 \u2022\u2022\u2022",
+        8 => "\u2022\u2022\u2022\u2022 \u2022\u2022\u2022\u2022",
+        _ when length > 0 => new string('\u2022', length),
+        _ => string.Empty,
+    };
 }

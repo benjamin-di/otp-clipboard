@@ -26,7 +26,7 @@ public class PreferenceStorageTests
     }
 
     [Fact]
-    public async Task OnlyFourBooleanPreferencesReachDiskAndRoundTrip()
+    public async Task OnlyFiveBooleanPreferencesReachDiskAndRoundTrip()
     {
         var dir = Directory.CreateTempSubdirectory();
         try
@@ -38,33 +38,39 @@ public class PreferenceStorageTests
                 ShowPopup = false,
                 AutoClearClipboard = false,
                 AllowLocalBridgePipe = true,
+                RequireUnlock = true,
             };
             await preferences.SaveAsync(path);
             Assert.Equal(path, Assert.Single(Directory.GetFiles(dir.FullName)));
 
             string[] lines = (await File.ReadAllTextAsync(path))
                 .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-            Assert.Equal(4, lines.Length);
+            Assert.Equal(5, lines.Length);
             Assert.Contains("PhoneLinkOnly=true", lines);
             Assert.Contains("ShowPopup=false", lines);
             Assert.Contains("AutoClearClipboard=false", lines);
             Assert.Contains("AllowLocalBridgePipe=true", lines);
+            Assert.Contains("RequireUnlock=true", lines);
 
             var reloaded = await AppPreferences.LoadAsync(path);
             Assert.True(reloaded.PhoneLinkOnly);
             Assert.False(reloaded.ShowPopup);
             Assert.False(reloaded.AutoClearClipboard);
             Assert.True(reloaded.AllowLocalBridgePipe);
+            Assert.True(reloaded.RequireUnlock);
         }
         finally { dir.Delete(recursive: true); }
     }
 
     [Fact]
-    public void AllowLocalBridgePipeDefaultsToFalseAndFormatsAsFalse()
+    public void AllowLocalBridgePipeAndRequireUnlockDefaultToFalse()
     {
         var defaults = new AppPreferences();
         Assert.False(defaults.AllowLocalBridgePipe);
-        Assert.Contains("AllowLocalBridgePipe=false", AppPreferences.FormatKeyValue(defaults));
+        Assert.False(defaults.RequireUnlock);
+        string formatted = AppPreferences.FormatKeyValue(defaults);
+        Assert.Contains("AllowLocalBridgePipe=false", formatted);
+        Assert.Contains("RequireUnlock=false", formatted);
     }
 
     [Fact]

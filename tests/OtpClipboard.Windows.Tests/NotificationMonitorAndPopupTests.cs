@@ -29,7 +29,7 @@ public class NotificationMonitorAndPopupTests
                 using var clipboard = new ClipboardService(dispatcher);
                 using var monitor = new NotificationMonitorService(dispatcher, clipboard);
                 var actions = new TrayMenuActions(
-                    GetState: () => new TrayMenuState("Test", null, false, true, false, true, true, false, false, false),
+                    GetState: () => new TrayMenuState("Test", null, false, true, false, true, true, false, false, false, false),
                     RecopyLast: () => { },
                     GrantNotificationAccess: () => { },
                     ScanNow: () => { },
@@ -37,6 +37,7 @@ public class NotificationMonitorAndPopupTests
                     ToggleAllowLocalBridgePipe: () => { },
                     ToggleShowPopup: () => { },
                     ToggleAutoClearClipboard: () => { },
+                    ToggleRequireUnlock: () => { },
                     ToggleStartWithWindows: () => { },
                     TogglePause: () => { },
                     Exit: () => { });
@@ -99,7 +100,7 @@ public class NotificationMonitorAndPopupTests
             {
                 using var hostWindow = new DesktopHostWindow();
                 var actions = new TrayMenuActions(
-                    GetState: () => new TrayMenuState("Test", null, false, true, false, true, true, false, false, false),
+                    GetState: () => new TrayMenuState("Test", null, false, true, false, true, true, false, false, false, false),
                     RecopyLast: () => { },
                     GrantNotificationAccess: () => { },
                     ScanNow: () => { },
@@ -107,6 +108,7 @@ public class NotificationMonitorAndPopupTests
                     ToggleAllowLocalBridgePipe: () => { },
                     ToggleShowPopup: () => { },
                     ToggleAutoClearClipboard: () => { },
+                    ToggleRequireUnlock: () => { },
                     ToggleStartWithWindows: () => { },
                     TogglePause: () => { },
                     Exit: () => { });
@@ -308,6 +310,117 @@ public class NotificationMonitorAndPopupTests
         staThread.SetApartmentState(ApartmentState.STA);
         staThread.Start();
         Assert.True(staThread.Join(TimeSpan.FromSeconds(10)), "STA thread timed out.");
+        if (failure is not null)
+            throw failure;
+    }
+
+    [Fact]
+    public void RequireUnlockWithholdsClipboardUntilApprovedAndWipesOnCancel()
+    {
+        Exception? failure = null;
+
+        var staThread = new Thread(() =>
+        {
+            try
+            {
+                using var dispatcher = new BackgroundDispatcher();
+                SynchronizationContext.SetSynchronizationContext(dispatcher);
+                using var hostWindow = new DesktopHostWindow();
+                using var clipboard = new ClipboardService(dispatcher);
+                using var monitor = new NotificationMonitorService(dispatcher, clipboard);
+                monitor.Preferences.ShowPopup = false; // Even with ShowPopup=false, RequireUnlock still raises locked popup
+                monitor.Preferences.RequireUnlock = true;
+
+                var actions = new TrayMenuActions(
+                    GetState: () => new TrayMenuState("Test", null, false, true, false, false, true, true, false, false, false),
+                    RecopyLast: () => { },
+                    GrantNotificationAccess: () => { },
+                    ScanNow: () => { },
+                    TogglePhoneLinkOnly: () => { },
+                    ToggleAllowLocalBridgePipe: () => { },
+                    ToggleShowPopup: () => { },
+                    ToggleAutoClearClipboard: () => { },
+                    ToggleRequireUnlock: () => { },
+                    ToggleStartWithWindows: () => { },
+                    TogglePause: () => { },
+                    Exit: () => { });
+
+                using var desktop = new DesktopIntegration(hostWindow.Handle, actions);
+                bool nextUnlockSucceeds = false;
+                var lockedShown = new ManualResetEventSlim(false);
+
+                monitor.LockedCodeReceived += (code, source) =>
+                {
+                    var (shown, _) = desktop.ShowLockedCode(code, source, async (_, lockedCode, lockedSource) =>
+                    {
+                        if (!nextUnlockSucceeds) return false;
+                        return await monitor.CommitUnlockedCodeAsync(lockedCode, lockedSource);
+                    });
+                    Assert.True(shown);
+                    lockedShown.Set();
+                };
+
+                // 1. Canceled unlock must leave LastCopiedCode null and dismiss card.
+                Task t1 = Task.Run(() => monitor.IngestFromLocalBridgeAsync(new Core.LocalBridgeRequest("iPhone", null, "618293")));
+                var deadline = DateTime.UtcNow.AddSeconds(5);
+                while ((!t1.IsCompleted || !lockedShown.IsSet) && DateTime.UtcNow < deadline)
+                {
+                    dispatcher.Drain();
+                    hostWindow.PumpPendingMessages();
+                    Thread.Sleep(10);
+                }
+                Assert.True(t1.IsCompleted && lockedShown.IsSet);
+                Assert.Null(monitor.LastCopiedCode);
+                Assert.True(desktop.IsPopupVisible);
+                Assert.True(desktop.IsPopupLocked);
+
+                Task cancelTask = desktop.TriggerUnlockAsync();
+                while (!cancelTask.IsCompleted && DateTime.UtcNow < deadline)
+                {
+                    dispatcher.Drain();
+                    hostWindow.PumpPendingMessages();
+                    Thread.Sleep(10);
+                }
+                cancelTask.GetAwaiter().GetResult();
+                Assert.False(desktop.IsPopupVisible);
+                Assert.Null(monitor.LastCopiedCode);
+
+                // 2. Approved unlock must copy to clipboard, set LastCopiedCode, and reveal card.
+                lockedShown.Reset();
+                nextUnlockSucceeds = true;
+                Task t2 = Task.Run(() => monitor.IngestFromLocalBridgeAsync(new Core.LocalBridgeRequest("iPhone", null, "729304")));
+                deadline = DateTime.UtcNow.AddSeconds(5);
+                while ((!t2.IsCompleted || !lockedShown.IsSet) && DateTime.UtcNow < deadline)
+                {
+                    dispatcher.Drain();
+                    hostWindow.PumpPendingMessages();
+                    Thread.Sleep(10);
+                }
+                Assert.True(t2.IsCompleted && lockedShown.IsSet);
+                Assert.Null(monitor.LastCopiedCode);
+                Assert.True(desktop.IsPopupLocked);
+
+                Task approveTask = desktop.TriggerUnlockAsync();
+                while (!approveTask.IsCompleted && DateTime.UtcNow < deadline)
+                {
+                    dispatcher.Drain();
+                    hostWindow.PumpPendingMessages();
+                    Thread.Sleep(10);
+                }
+                approveTask.GetAwaiter().GetResult();
+                Assert.True(desktop.IsPopupVisible);
+                Assert.False(desktop.IsPopupLocked);
+                Assert.Equal("729304", monitor.LastCopiedCode);
+            }
+            catch (Exception ex)
+            {
+                failure = ex;
+            }
+        });
+
+        staThread.SetApartmentState(ApartmentState.STA);
+        staThread.Start();
+        Assert.True(staThread.Join(TimeSpan.FromSeconds(15)), "STA thread timed out.");
         if (failure is not null)
             throw failure;
     }

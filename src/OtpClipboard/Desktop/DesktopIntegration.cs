@@ -13,6 +13,7 @@ internal sealed record TrayMenuState(
     bool AllowLocalBridgePipe,
     bool ShowPopup,
     bool AutoClearClipboard,
+    bool RequireUnlock,
     bool? StartWithWindows,
     bool CanChangeStartup,
     bool IsPaused);
@@ -26,6 +27,7 @@ internal sealed record TrayMenuActions(
     Action ToggleAllowLocalBridgePipe,
     Action ToggleShowPopup,
     Action ToggleAutoClearClipboard,
+    Action ToggleRequireUnlock,
     Action ToggleStartWithWindows,
     Action TogglePause,
     Action Exit);
@@ -49,6 +51,7 @@ internal sealed class DesktopIntegration : IDisposable
     private const uint CmdPauseResume = 108;
     private const uint CmdExit = 109;
     private const uint CmdAllowLocalBridgePipe = 111;
+    private const uint CmdRequireUnlock = 112;
 
     private readonly TrayMenuActions _actions;
     private readonly uint _uiThread;
@@ -61,7 +64,10 @@ internal sealed class DesktopIntegration : IDisposable
     private uint _taskbarCreated;
     private bool _classRegistered, _trayV4, _wtsRegistered, _disposed, _placing, _menuOpen;
     private bool _visible, _pressed, _hover, _closeHover, _pressedClose, _roundedByDwm;
-    private string _code = string.Empty, _display = string.Empty, _source = string.Empty;
+    private bool _locked, _verifying;
+    private long _cardGeneration;
+    private Func<IntPtr, string, string, Task<bool>>? _onUnlock;
+    private string _code = string.Empty, _display = string.Empty, _source = string.Empty, _rawSource = string.Empty;
     private bool _lightTheme, _highContrast;
     private uint _accentColor, _dpi = 96;
     private IntPtr _monitor;
@@ -73,6 +79,7 @@ internal sealed class DesktopIntegration : IDisposable
     public event Action<bool>? SessionLockChanged;
     public bool IsTrayAvailable { get; private set; }
     internal bool IsPopupVisible => _visible && _popup != IntPtr.Zero && IsWindowVisible(_popup);
+    internal bool IsPopupLocked => _visible && _locked;
 
     public DesktopIntegration(IntPtr owner, TrayMenuActions actions)
     {
@@ -161,15 +168,41 @@ internal sealed class DesktopIntegration : IDisposable
 
     public (bool Shown, string? FailureReason) ShowCode(string code, string source, IntPtr monitor = default)
     {
+        return ShowCardCore(code, source, source, locked: false, onUnlock: null, monitor: monitor);
+    }
+
+    public (bool Shown, string? FailureReason) ShowLockedCode(
+        string code,
+        string source,
+        Func<IntPtr, string, string, Task<bool>> onUnlock,
+        IntPtr monitor = default)
+    {
+        ArgumentNullException.ThrowIfNull(onUnlock);
+        return ShowCardCore(code, $"{source} · Locked", source, locked: true, onUnlock: onUnlock, monitor: monitor);
+    }
+
+    private (bool Shown, string? FailureReason) ShowCardCore(
+        string code,
+        string displaySource,
+        string rawSource,
+        bool locked,
+        Func<IntPtr, string, string, Task<bool>>? onUnlock,
+        IntPtr monitor)
+    {
         VerifyAccess();
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (code.Length is < 4 or > 8 || !code.All(char.IsAsciiDigit))
             throw new ArgumentException("Expected 4–8 digits.", nameof(code));
 
         DismissCore();
+        _cardGeneration++;
         _code = code;
-        _source = source;
-        _display = PopupCountdown.FormatDigits(code);
+        _source = displaySource;
+        _rawSource = rawSource;
+        _locked = locked;
+        _verifying = false;
+        _onUnlock = onUnlock;
+        _display = locked ? PopupCountdown.FormatMasked(code.Length) : PopupCountdown.FormatDigits(code);
         _countdown = new(TimeProvider.System);
         _monitor = monitor != IntPtr.Zero ? monitor : ResolveActiveMonitor();
         RefreshTheme();
@@ -190,6 +223,50 @@ internal sealed class DesktopIntegration : IDisposable
 
         RefreshHover();
         return (true, null);
+    }
+
+    internal async Task TriggerUnlockAsync()
+    {
+        VerifyAccess();
+        if (_disposed || !_visible || !_locked || _verifying || _onUnlock is null) return;
+
+        _verifying = true;
+        _countdown.SetPaused(true);
+        long generation = _cardGeneration;
+        string code = _code;
+        string rawSource = _rawSource;
+        Func<IntPtr, string, string, Task<bool>> callback = _onUnlock;
+        InvalidateRect(_popup, IntPtr.Zero, false);
+
+        SetForegroundWindow(_popup);
+        bool unlocked;
+        try
+        {
+            unlocked = await callback(_popup, code, rawSource);
+        }
+        catch (Exception ex)
+        {
+            Services.BackgroundWork.Report("Unlock verification code", ex);
+            unlocked = false;
+        }
+
+        if (_disposed || !_visible || generation != _cardGeneration)
+            return;
+
+        if (!unlocked)
+        {
+            DismissCore();
+            return;
+        }
+
+        _locked = false;
+        _verifying = false;
+        _onUnlock = null;
+        _display = PopupCountdown.FormatDigits(code);
+        _source = $"{rawSource} · Copied";
+        _countdown = new(TimeProvider.System);
+        InvalidateRect(_popup, IntPtr.Zero, false);
+        RefreshHover();
     }
 
     private static IntPtr ResolveActiveMonitor()
@@ -463,6 +540,8 @@ internal sealed class DesktopIntegration : IDisposable
                 new UIntPtr(CmdShowPopup), "Floating Paste Card");
             AppendMenu(menu, MF_STRING | (state.AutoClearClipboard ? MF_CHECKED : 0),
                 new UIntPtr(CmdAutoClear), "Auto-Clear Clipboard (60s)");
+            AppendMenu(menu, MF_STRING | (state.RequireUnlock ? MF_CHECKED : 0),
+                new UIntPtr(CmdRequireUnlock), "Require Unlock (Windows Hello)");
 
             uint startupFlags = MF_STRING |
                 (state.StartWithWindows == true ? MF_CHECKED : 0) |
@@ -508,6 +587,7 @@ internal sealed class DesktopIntegration : IDisposable
             case CmdAllowLocalBridgePipe: _actions.ToggleAllowLocalBridgePipe(); break;
             case CmdShowPopup: _actions.ToggleShowPopup(); break;
             case CmdAutoClear: _actions.ToggleAutoClearClipboard(); break;
+            case CmdRequireUnlock: _actions.ToggleRequireUnlock(); break;
             case CmdStartup: _actions.ToggleStartWithWindows(); break;
             case CmdPauseResume: _actions.TogglePause(); break;
             case CmdExit: _actions.Exit(); break;
@@ -587,6 +667,7 @@ internal sealed class DesktopIntegration : IDisposable
                         if (pressed && Contains(client, x, y) && _pressedClose == Contains(CloseRect(client.Right), x, y))
                         {
                             if (_pressedClose) DismissCore();
+                            else if (_locked) Services.BackgroundWork.Run("Unlock verification code", TriggerUnlockAsync);
                             else FillCode();
                         }
                         return IntPtr.Zero;
@@ -705,9 +786,11 @@ internal sealed class DesktopIntegration : IDisposable
             if (_closeHover) DrawPill(dc, close, colors.Hover, colors.Divider);
             DrawLabel(dc, "×", close, colors.Text, true);
 
-            var paste = new RECT { Left = width - Scale(80), Top = Scale(51), Right = width - Scale(16), Bottom = Scale(83) };
+            int pillWidth = _locked ? Scale(74) : Scale(64);
+            var paste = new RECT { Left = width - Scale(16) - pillWidth, Top = Scale(51), Right = width - Scale(16), Bottom = Scale(83) };
             DrawPill(dc, paste, _pressed && !_pressedClose ? colors.Pressed : colors.Hover, colors.Divider);
-            DrawLabel(dc, "Paste", paste, colors.Text, true);
+            string actionLabel = _locked ? (_verifying ? "..." : "Unlock") : "Paste";
+            DrawLabel(dc, actionLabel, paste, colors.Text, true);
             SelectObject(dc, fonts.Code);
             var digits = new RECT { Left = Scale(16), Top = Scale(38), Right = paste.Left - Scale(8), Bottom = Scale(94) };
             DrawLabel(dc, _display, digits, colors.Text);
@@ -762,7 +845,11 @@ internal sealed class DesktopIntegration : IDisposable
 
     private void DismissCore()
     {
+        _cardGeneration++;
         _visible = false;
+        _locked = false;
+        _verifying = false;
+        _onUnlock = null;
         _pressed = _hover = _closeHover = _pressedClose = false;
         if (_timer != UIntPtr.Zero) { KillTimer(_popup, _timer); _timer = UIntPtr.Zero; }
         if (_popup != IntPtr.Zero)
@@ -771,7 +858,7 @@ internal sealed class DesktopIntegration : IDisposable
             ShowWindow(_popup, 0);
         }
         _pressedTarget = default;
-        _code = _display = _source = string.Empty;
+        _code = _display = _source = _rawSource = string.Empty;
         _fonts?.Dispose();
         _fonts = null;
     }

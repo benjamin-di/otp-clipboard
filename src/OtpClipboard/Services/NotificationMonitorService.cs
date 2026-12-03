@@ -100,6 +100,7 @@ public sealed class NotificationMonitorService : IDisposable
 
     public event Action? StateChanged;
     public event Action<string, string>? CodeCopied;
+    public event Action<string, string>? LockedCodeReceived;
     public TimeSpan? LastEventToClipboard { get; private set; }
     public string? LastCopyTrigger { get; private set; }
     public string? LastPopupOutcome { get; private set; }
@@ -313,6 +314,27 @@ public sealed class NotificationMonitorService : IDisposable
         SyncLocalBridgeServer();
         await SavePreferencesQuietlyAsync();
         RaiseStateChanged();
+    }
+
+    public async Task SetRequireUnlockAsync(bool value)
+    {
+        Preferences.RequireUnlock = value;
+        await SavePreferencesQuietlyAsync();
+        RaiseStateChanged();
+    }
+
+    public Task<bool> CommitUnlockedCodeAsync(string code, string source, CancellationToken cancellation = default)
+    {
+        if (_disposed || _sessionLocked || string.IsNullOrEmpty(code))
+            return Task.FromResult(false);
+
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token, cancellation);
+        return CopyCodeAsync(
+            new NotificationCode(code, DateTimeOffset.Now, source),
+            showPopup: false,
+            linked.Token,
+            trigger: "Unlocked",
+            bypassUnlockGate: true);
     }
 
     public async Task<string> IngestFromLocalBridgeAsync(
@@ -895,16 +917,17 @@ public sealed class NotificationMonitorService : IDisposable
         bool showPopup,
         CancellationToken token,
         long eventAt = 0,
-        string trigger = "Toast")
+        string trigger = "Toast",
+        bool bypassUnlockGate = false)
     {
         // Both WinRT Clipboard and Win32 DesktopIntegration require the STA UI context.
         if (SynchronizationContext.Current == _uiContext)
-            return CopyCodeOnUiThreadAsync(candidate, showPopup, token, eventAt, trigger);
+            return CopyCodeOnUiThreadAsync(candidate, showPopup, token, eventAt, trigger, bypassUnlockGate);
 
         var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         _uiContext.Post(_ => BackgroundWork.Run("Copy verification code", async () =>
         {
-            try { tcs.TrySetResult(await CopyCodeOnUiThreadAsync(candidate, showPopup, token, eventAt, trigger)); }
+            try { tcs.TrySetResult(await CopyCodeOnUiThreadAsync(candidate, showPopup, token, eventAt, trigger, bypassUnlockGate)); }
             catch (OperationCanceledException) { tcs.TrySetResult(false); }
             catch (Exception ex) { tcs.TrySetException(ex); }
         }), null);
@@ -916,9 +939,19 @@ public sealed class NotificationMonitorService : IDisposable
         bool showPopup,
         CancellationToken token,
         long eventAt,
-        string trigger)
+        string trigger,
+        bool bypassUnlockGate)
     {
         if (_disposed || _sessionLocked || token.IsCancellationRequested) return false;
+        if (Preferences.RequireUnlock && !bypassUnlockGate)
+        {
+            if (eventAt != 0) LastEventToClipboard = Stopwatch.GetElapsedTime(eventAt, Stopwatch.GetTimestamp());
+            LastCopyTrigger = trigger;
+            LastStatusText = "Unlock required";
+            RaiseLockedCodeReceived(candidate.Code, candidate.Source);
+            RaiseStateChanged();
+            return true;
+        }
         var result = await _clipboard.TryCopyAsync(candidate.Code, Preferences.AutoClearClipboard, token, writtenAt =>
         {
             if (token.IsCancellationRequested || _sessionLocked) return;
@@ -961,6 +994,28 @@ public sealed class NotificationMonitorService : IDisposable
             {
                 LastPopupOutcome = $"Popup failed ({ex.GetType().Name})";
                 BackgroundWork.Report("Show verification popup", ex);
+                RaiseStateChanged();
+            }
+        }
+
+        if (SynchronizationContext.Current == _uiContext) InvokeCore();
+        else _uiContext.Post(_ => InvokeCore(), null);
+    }
+
+    internal void RaiseLockedCodeReceived(string code, string source)
+    {
+        if (_disposed) return;
+        void InvokeCore()
+        {
+            if (_disposed) return;
+            try
+            {
+                LockedCodeReceived?.Invoke(code, source);
+            }
+            catch (Exception ex)
+            {
+                LastPopupOutcome = $"Popup failed ({ex.GetType().Name})";
+                BackgroundWork.Report("Show locked verification popup", ex);
                 RaiseStateChanged();
             }
         }

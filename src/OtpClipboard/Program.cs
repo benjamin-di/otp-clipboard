@@ -20,6 +20,7 @@ internal static class Program
         using var hostWindow = new DesktopHostWindow();
         using var clipboard = new ClipboardService(dispatcher);
         using var monitor = new NotificationMonitorService(dispatcher, clipboard);
+        IUnlockVerifier unlockVerifier = new WindowsHelloVerifier();
 
         StartupStatus startupStatus = new(null, false, "Checking startup task…");
         bool exiting = false;
@@ -40,6 +41,7 @@ internal static class Program
             AllowLocalBridgePipe: monitor.Preferences.AllowLocalBridgePipe,
             ShowPopup: monitor.Preferences.ShowPopup,
             AutoClearClipboard: monitor.Preferences.AutoClearClipboard,
+            RequireUnlock: monitor.Preferences.RequireUnlock,
             StartWithWindows: startupStatus.IsEnabled,
             CanChangeStartup: startupStatus.CanChange,
             IsPaused: monitor.IsPaused);
@@ -64,6 +66,7 @@ internal static class Program
             ToggleAllowLocalBridgePipe: () => BackgroundWork.Run("ToggleAllowLocalBridgePipe", () => monitor.SetAllowLocalBridgePipeAsync(!monitor.Preferences.AllowLocalBridgePipe)),
             ToggleShowPopup: () => BackgroundWork.Run("ToggleShowPopup", () => monitor.SetShowPopupAsync(!monitor.Preferences.ShowPopup)),
             ToggleAutoClearClipboard: () => BackgroundWork.Run("ToggleAutoClearClipboard", () => monitor.SetAutoClearClipboardAsync(!monitor.Preferences.AutoClearClipboard)),
+            ToggleRequireUnlock: () => BackgroundWork.Run("ToggleRequireUnlock", () => monitor.SetRequireUnlockAsync(!monitor.Preferences.RequireUnlock)),
             ToggleStartWithWindows: () => BackgroundWork.Run("ToggleStartWithWindows", ToggleStartupAsync),
             TogglePause: () => monitor.TogglePause(),
             Exit: () =>
@@ -83,6 +86,19 @@ internal static class Program
             monitor.CodeCopied += (code, source) =>
             {
                 var (shown, reason) = desktop.ShowCode(code, $"{source} · Copied");
+                monitor.RecordPopupOutcome(shown, reason);
+            };
+            monitor.LockedCodeReceived += (code, source) =>
+            {
+                var (shown, reason) = desktop.ShowLockedCode(code, source, async (parentHwnd, lockedCode, lockedSource) =>
+                {
+                    UnlockOutcome outcome = await unlockVerifier.RequestUnlockAsync(
+                        parentHwnd,
+                        $"Unlock verification code ({lockedSource})");
+                    if (outcome != UnlockOutcome.Verified)
+                        return false;
+                    return await monitor.CommitUnlockedCodeAsync(lockedCode, lockedSource);
+                });
                 monitor.RecordPopupOutcome(shown, reason);
             };
 

@@ -19,6 +19,7 @@ public sealed class AppPreferences
     public bool ShowPopup { get; set; } = true;
     public bool AutoClearClipboard { get; set; } = true;
     public bool AllowLocalBridgePipe { get; set; } = false;
+    public bool RequireUnlock { get; set; } = false;
 
     public const string FileName = "preferences.cfg";
     internal const string LegacyFileName = "preferences.json";
@@ -108,6 +109,7 @@ public sealed class AppPreferences
             ShowPopup = ShowPopup,
             AutoClearClipboard = AutoClearClipboard,
             AllowLocalBridgePipe = AllowLocalBridgePipe,
+            RequireUnlock = RequireUnlock,
         });
 
         await FileGate.WaitAsync();
@@ -125,7 +127,8 @@ public sealed class AppPreferences
         $"PhoneLinkOnly={(prefs.PhoneLinkOnly ? "true" : "false")}\n" +
         $"ShowPopup={(prefs.ShowPopup ? "true" : "false")}\n" +
         $"AutoClearClipboard={(prefs.AutoClearClipboard ? "true" : "false")}\n" +
-        $"AllowLocalBridgePipe={(prefs.AllowLocalBridgePipe ? "true" : "false")}\n";
+        $"AllowLocalBridgePipe={(prefs.AllowLocalBridgePipe ? "true" : "false")}\n" +
+        $"RequireUnlock={(prefs.RequireUnlock ? "true" : "false")}\n";
 
     internal static AppPreferences ParseKeyValue(string content)
     {
@@ -171,6 +174,8 @@ public sealed class AppPreferences
             prefs.AutoClearClipboard = value;
         else if (key.Equals(nameof(AllowLocalBridgePipe), StringComparison.OrdinalIgnoreCase))
             prefs.AllowLocalBridgePipe = value;
+        else if (key.Equals(nameof(RequireUnlock), StringComparison.OrdinalIgnoreCase))
+            prefs.RequireUnlock = value;
     }
 
     private static async Task WriteAtomicallyAsync(string path, string content)
