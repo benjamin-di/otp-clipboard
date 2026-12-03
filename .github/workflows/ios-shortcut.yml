@@ -1,0 +1,35 @@
+name: Build Signed iOS Shortcut
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - scripts/generate-ios-shortcut.py
+      - .github/workflows/ios-shortcut.yml
+
+permissions:
+  contents: read
+
+jobs:
+  sign-shortcut:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate unsigned shortcut plist
+        run: python3 scripts/generate-ios-shortcut.py -o Forward-OTP.unsigned.shortcut
+
+      - name: Sign shortcut with macOS shortcuts CLI
+        run: |
+          shortcuts sign --mode anyone \
+            --input Forward-OTP.unsigned.shortcut \
+            --output Forward-OTP.shortcut
+          ls -lh Forward-OTP.shortcut
+
+      - name: Upload signed Forward-OTP.shortcut
+        uses: actions/upload-artifact@v4
+        with:
+          name: Forward-OTP-shortcut
+          path: Forward-OTP.shortcut
+          retention-days: 90
