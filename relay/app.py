@@ -678,12 +678,13 @@ def _render_snippets(endpoint_base: str, role: str, plaintext: str) -> str:
             "  -H 'Content-Type: text/plain' \\\n"
             "  --data-binary $'code=482910\\nsource=iPhone'"
         )
+        shortcut_url = "https://raw.githubusercontent.com/benjamin-di/otp-clipboard/main/relay/ios/Forward-OTP.shortcut"
         ios_snippet = (
-            f"URL: {api_otp}\n"
-            "Method: POST\n"
-            f"Header: Authorization: Bearer {plaintext}\n"
-            "Header: Content-Type: application/json\n"
-            'Body: {"code": "<matched 4-8 digits>", "source": "iPhone"}'
+            f"1. Download on iPhone: {shortcut_url}\n"
+            f"2. Paste Relay API URL: {api_otp}\n"
+            f"3. Paste Write Token:   {plaintext}\n"
+            "4. Run once unlocked (If no input -> Get Clipboard, copy 123456, tap Play -> Always Allow).\n"
+            "5. Automation -> + -> Message Contains 'code' (Run Immediately) -> Run Forward-OTP (Input: Message)."
         )
         android_snippet = (
             f"Webhook URL: {api_otp}\n"
@@ -693,7 +694,8 @@ def _render_snippets(endpoint_base: str, role: str, plaintext: str) -> str:
             'Body: {"code": "[extracted_code]", "source": "Android"}'
         )
         return (
-            '<div class="otp-snippet"><h3>iPhone Shortcut (Get Contents of URL)</h3>'
+            '<div class="otp-snippet"><h3>iPhone Shortcut (1-Tap Import)</h3>'
+            f'<p><a class="button secondary" href="{html.escape(shortcut_url, quote=True)}">Download Forward-OTP.shortcut</a></p>'
             f"<pre><code>{html.escape(ios_snippet)}</code></pre></div>"
             '<div class="otp-snippet"><h3>Android SmsForwarder</h3>'
             f"<pre><code>{html.escape(android_snippet)}</code></pre></div>"

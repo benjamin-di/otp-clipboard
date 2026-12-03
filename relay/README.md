@@ -51,6 +51,11 @@ docker compose up -d --build
 
 Register `<OTP_RELAY_PUBLIC_URL>/connections/callback` as an allowed redirect URI on your OIDC provider.
 
+## Phone Clients
+
+- **iPhone (1-tap Shortcut):** Import the pre-signed [`Forward-OTP.shortcut`](ios/Forward-OTP.shortcut) and follow [`relay/ios/README.md`](ios/README.md).
+- **Android:** Use **SmsForwarder** with a webhook rule pointing to `POST <base>/api/otp` and `Authorization: Bearer <write-token>` (copy-paste snippet shown on token mint).
+
 ## Running Tests
 
 ```bash

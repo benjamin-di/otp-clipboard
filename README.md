@@ -62,6 +62,15 @@ On first launch, click **Allow** on the Windows Notification Access prompt so OT
 
 On startup and resume, the first accessible Phone Link feed establishes a baseline so older cards are not copied unexpectedly. Subsequent notification updates trigger a debounced in-memory scan for new codes. Choose **Scan Current Notifications** to copy the newest available code on demand.
 
+## Phone-Link-Free Relay (iPhone & Android)
+
+For forwarding SMS codes over HTTPS without Microsoft Phone Link or Bluetooth:
+
+- **Server:** Self-hosted ephemeral OIDC-backed SSE relay in [`relay/`](relay/README.md) (zero disk persistence for OTPs).
+- **Windows / macOS Listener:** `otp-relay-listen` (`src/OtpClipboard.RelayClient`) or [`scripts/otp-relay-listen.sh`](scripts/otp-relay-listen.sh), feeding `OtpClipboard` over the opt-in local named pipe (`Allow Local Bridge Pipe`).
+- **iPhone:** 1-tap signed Shortcut [`relay/ios/Forward-OTP.shortcut`](relay/ios/Forward-OTP.shortcut) — see [`relay/ios/README.md`](relay/ios/README.md).
+- **Android:** SmsForwarder webhook to `POST <relay>/api/otp`.
+
 ## Attribution & License
 
 Licensed under the [MIT License](LICENSE).
