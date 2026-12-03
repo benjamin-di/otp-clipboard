@@ -46,6 +46,7 @@ public sealed class NotificationMonitorService : IDisposable
     private bool _manualScanRunning;
     private bool _pausedByUser;
     private bool _sessionLocked;
+    private bool _notificationSubscribed;
     private bool _disposed;
 
     // Queues, dedupe and their owners share a lifetime. Late continuations from a
@@ -269,7 +270,9 @@ public sealed class NotificationMonitorService : IDisposable
             LastCopiedCode = null;
             _clipboard.ClearNowIfMatches(previousCode);
         }
-        RefreshAccess();
+
+        if (SynchronizationContext.Current == _uiContext) RefreshAccess();
+        else _uiContext.Post(_ => { if (!_disposed) RefreshAccess(); }, null);
     }
 
     private void OnClipboardAutoClearElapsed(string clearedCode)
@@ -454,7 +457,11 @@ public sealed class NotificationMonitorService : IDisposable
         if (_session is not null || _disposed) return;
         var session = new MonitoringSession(_recentCodes);
         _session = session;
-        try { _listener.NotificationChanged += OnNotificationChanged; }
+        try
+        {
+            _listener.NotificationChanged += OnNotificationChanged;
+            _notificationSubscribed = true;
+        }
         catch (Exception ex) { BackgroundWork.Report("Subscribe to notifications", ex); }
         StartWpnWatcher(session);
         StartUiaWatcher(session);
@@ -470,8 +477,12 @@ public sealed class NotificationMonitorService : IDisposable
         StopUiaPollTimer();
         StopUiaWatcher();
         StopWpnWatcher();
-        try { _listener.NotificationChanged -= OnNotificationChanged; }
-        catch (Exception ex) { BackgroundWork.Report("Unsubscribe notifications", ex); }
+        if (_notificationSubscribed)
+        {
+            _notificationSubscribed = false;
+            try { _listener.NotificationChanged -= OnNotificationChanged; }
+            catch (Exception ex) { BackgroundWork.Report("Unsubscribe notifications", ex); }
+        }
         session.Stop.Cancel();
         session.Stop.Dispose();
         session.Pending.Clear();
