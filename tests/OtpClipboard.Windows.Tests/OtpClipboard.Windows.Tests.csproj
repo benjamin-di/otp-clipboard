@@ -10,5 +10,6 @@
     <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
     <ProjectReference Include="..\..\src\OtpClipboard\OtpClipboard.csproj" />
     <ProjectReference Include="..\..\src\OtpClipboard.Send\OtpClipboard.Send.csproj" />
+    <ProjectReference Include="..\..\src\OtpClipboard.RelayClient\OtpClipboard.RelayClient.csproj" />
   </ItemGroup>
 </Project>
