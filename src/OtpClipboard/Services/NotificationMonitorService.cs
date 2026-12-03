@@ -45,7 +45,7 @@ public sealed class NotificationMonitorService : IDisposable
     private volatile MonitoringSession? _session;
     private bool _manualScanRunning;
     private bool _pausedByUser;
-    private bool _sessionLocked;
+    private volatile bool _sessionLocked;
     private bool _notificationSubscribed;
     private bool _disposed;
 
@@ -402,7 +402,7 @@ public sealed class NotificationMonitorService : IDisposable
 
     public async Task ScanCurrentNotificationsAsync()
     {
-        if (_disposed || _manualScanRunning) return;
+        if (_disposed || _manualScanRunning || _sessionLocked) return;
         long scanAt = Stopwatch.GetTimestamp();
         _manualScanRunning = true;
         try
@@ -446,7 +446,7 @@ public sealed class NotificationMonitorService : IDisposable
 
     public async Task<bool> RecopyLastAsync()
     {
-        if (string.IsNullOrEmpty(LastCopiedCode)) return false;
+        if (_sessionLocked || string.IsNullOrEmpty(LastCopiedCode)) return false;
 
         string code = LastCopiedCode;
         return await CopyCodeAsync(new NotificationCode(code, null, _lastSource), true, _shutdown.Token, trigger: "Manual");
@@ -918,9 +918,10 @@ public sealed class NotificationMonitorService : IDisposable
         long eventAt,
         string trigger)
     {
+        if (_disposed || _sessionLocked || token.IsCancellationRequested) return false;
         var result = await _clipboard.TryCopyAsync(candidate.Code, Preferences.AutoClearClipboard, token, writtenAt =>
         {
-            if (token.IsCancellationRequested) return;
+            if (token.IsCancellationRequested || _sessionLocked) return;
             if (eventAt != 0) LastEventToClipboard = Stopwatch.GetElapsedTime(eventAt, writtenAt);
             LastCopyTrigger = trigger;
             LastCopiedCode = candidate.Code;
@@ -937,6 +938,12 @@ public sealed class NotificationMonitorService : IDisposable
             }
             RaiseStateChanged();
         });
+        if (_sessionLocked)
+        {
+            LastCopiedCode = null;
+            _clipboard.ClearNowIfMatches(candidate.Code);
+            return false;
+        }
         return result.Success && !token.IsCancellationRequested;
     }
 

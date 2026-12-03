@@ -266,7 +266,7 @@ public class RelayClientTests
     public async Task StreamClientDisconnectsOnSessionLockAndReconnectsOnUnlock()
     {
         int connectionCount = 0;
-        var firstConnected = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstReceived = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var firstClosed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var secondReceived = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var receivedCodes = new List<string>();
@@ -278,7 +278,6 @@ public class RelayClientTests
             if (attempt == 1)
             {
                 await ctx.WriteChunkAsync("event: otp\ndata: code=111222\ndata: source=iPhone\n\n", ct);
-                firstConnected.TrySetResult(true);
                 try
                 {
                     // Wait until client disconnects on lock (detected via write/read EOF).
@@ -319,6 +318,8 @@ public class RelayClientTests
         Task<RelayStopReason> runTask = client.RunAsync((evt, _) =>
         {
             receivedCodes.Add(evt.Code);
+            if (evt.Code == "111222")
+                firstReceived.TrySetResult(true);
             if (evt.Code == "333444")
             {
                 secondReceived.TrySetResult(true);
@@ -327,7 +328,7 @@ public class RelayClientTests
             return Task.CompletedTask;
         }, runCts.Token);
 
-        Assert.True(await firstConnected.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(await firstReceived.Task.WaitAsync(TimeSpan.FromSeconds(5)));
 
         // Lock session -> active SSE connection must close promptly and stay disconnected.
         lockGate.SetLocked(true);
@@ -340,6 +341,17 @@ public class RelayClientTests
         Assert.True(await secondReceived.Task.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.Equal(RelayStopReason.Cancelled, await runTask.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.Equal(new[] { "111222", "333444" }, receivedCodes);
+    }
+
+    [Theory]
+    [InlineData("https://relay.example.com/otp", true)]
+    [InlineData("http://127.0.0.1:8080/otp", true)]
+    [InlineData("http://localhost:8080", true)]
+    [InlineData("http://relay.example.com/otp", false)]
+    [InlineData("http://192.168.1.10:8080/otp", false)]
+    public void RelayUrlValidatorRequiresHttpsForRemoteHosts(string url, bool expected)
+    {
+        Assert.Equal(expected, RelayCredentialStore.TryNormalizeBaseUrl(url, out _));
     }
 
     private sealed class LoopbackSseServer : IAsyncDisposable

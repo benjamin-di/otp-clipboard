@@ -124,14 +124,19 @@ internal sealed class RelayCredentialStore
         if (!Uri.TryCreate(trimmed, UriKind.Absolute, out Uri? uri))
             return false;
 
-        if (!uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) &&
-            !uri.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase))
+        if (uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
         {
-            return false;
+            normalized = trimmed;
+            return true;
         }
 
-        normalized = trimmed;
-        return true;
+        if (uri.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) && uri.IsLoopback)
+        {
+            normalized = trimmed;
+            return true;
+        }
+
+        return false;
     }
 
     private static void WriteAtomic(string destinationPath, byte[] data)

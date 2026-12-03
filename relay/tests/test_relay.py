@@ -913,10 +913,10 @@ def test_same_read_token_replaces_existing_stream_and_ui_shows_activity(tmp_path
                 _wid, write_tok = await _mint_via_ui(client, sid="sid-alice", role="write", label="iPhone")
                 _rid, read_tok = await _mint_via_ui(client, sid="sid-alice", role="read", label="Laptop")
 
-                # Before use: Idle and Never
+                # Before use: Idle and —
                 home_before = await client.get("/", cookies=cookies)
                 assert "Idle" in home_before.text
-                assert "Never" in home_before.text
+                assert "<td>—</td>" in home_before.text
 
                 first_ready = asyncio.Event()
                 second_ready = asyncio.Event()
@@ -939,10 +939,16 @@ def test_same_read_token_replaces_existing_stream_and_ui_shows_activity(tmp_path
                 home_active = await client.get("/", cookies=cookies)
                 assert "1 active" in home_active.text
 
-                # Second connect with the same read token must close the first stream
+                # HEAD /api/stream must return 405 and NOT evict the active stream
+                head_resp = await client.head("/api/stream", headers={"Authorization": f"Bearer {read_tok}"})
+                assert head_resp.status_code == 405
+                assert not t1.done()
+
+                # Second connect with the same read token must close the first stream with event: replaced
                 t2 = asyncio.create_task(consume(second_ready, second_chunks))
                 await asyncio.wait_for(second_ready.wait(), timeout=2.0)
                 await asyncio.wait_for(t1, timeout=2.0)
+                assert "event: replaced\ndata: reason=superseded\n\n" in "".join(first_chunks)
 
                 # Subsequent OTP arrives only on the second stream
                 post_resp = await client.post(
@@ -958,9 +964,10 @@ def test_same_read_token_replaces_existing_stream_and_ui_shows_activity(tmp_path
                 assert "654321" not in "".join(first_chunks)
                 assert "654321" in "".join(second_chunks)
 
-                # UI shows Last used timestamp (no longer Never for either token)
+                # UI shows replacement count and Last used timestamp
                 home_after = await client.get("/", cookies=cookies)
-                assert "Never" not in home_after.text
+                assert "1 replaced" in home_after.text
+                assert "2023-11-14" in home_after.text
 
     _run(scenario())
 
@@ -973,3 +980,71 @@ def test_read_token_ttl_is_30_days_and_write_token_is_90_days(tmp_path: Path) ->
 
     assert write_rec.expires_at - write_rec.created_at == pytest.approx(90 * 24 * 60 * 60)
     assert read_rec.expires_at - read_rec.created_at == pytest.approx(30 * 24 * 60 * 60)
+
+
+def test_legacy_90_day_read_token_is_clamped_to_30_days_on_load(tmp_path: Path) -> None:
+    clock = FakeClock()
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(mode=0o700)
+    raw_token = "legacy-read-token-value"
+    tokens_file = state_dir / "tokens.json"
+    tokens_file.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "tokens": [
+                    {
+                        "id": "tok_legacyread12",
+                        "sub": "sub-a",
+                        "role": "read",
+                        "label": "Old Laptop",
+                        "token_hash": relay_app._sha256_hex(raw_token),
+                        "created_at": clock.now,
+                        "expires_at": clock.now + (90 * 24 * 60 * 60),
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    tokens_file.chmod(0o600)
+
+    store = relay_app.TokenStore(state_dir, clock=clock)
+    rec = store.verify(raw_token)
+    assert rec is not None
+    assert rec.expires_at == pytest.approx(clock.now + (30 * 24 * 60 * 60))
+
+    clock.advance(30 * 24 * 60 * 60 + 1)
+    assert store.verify(raw_token) is None
+
+
+def test_token_store_revoke_preserves_memory_state_on_persist_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = FakeClock()
+    store = relay_app.TokenStore(tmp_path / "state", clock=clock)
+    rec, raw = store.mint(sub="sub-a", role="read", label="Laptop")
+
+    def boom(_tokens: Any = None) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store, "_persist_locked", boom)
+    with pytest.raises(OSError, match="disk full"):
+        store.revoke(sub="sub-a", token_id=rec.id)
+
+    # Token must remain in memory so a subsequent retry can still revoke it.
+    assert store.verify(raw) is not None
+    assert [t.id for t in store.list_for_sub("sub-a")] == [rec.id]
+
+
+def test_stream_flap_limit_returns_429(tmp_path: Path) -> None:
+    clock = FakeClock()
+    broker = relay_app.StreamBroker(flap_window_seconds=60.0, flap_limit=3, clock=clock)
+    s1 = broker.subscribe(sub="sub-a", token_id="tok_flap1234")
+    assert s1 is not None
+    s2 = broker.subscribe(sub="sub-a", token_id="tok_flap1234")
+    assert s2 is not None and s1.closed
+    s3 = broker.subscribe(sub="sub-a", token_id="tok_flap1234")
+    assert s3 is not None and s2.closed
+    with pytest.raises(relay_app.StreamFlapError):
+        broker.subscribe(sub="sub-a", token_id="tok_flap1234")
+    assert s3.closed
+    assert broker.recent_replacements("tok_flap1234") == 3

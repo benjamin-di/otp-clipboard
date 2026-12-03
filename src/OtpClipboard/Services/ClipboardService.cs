@@ -19,6 +19,7 @@ public sealed class ClipboardService : IDisposable
 
     private readonly SynchronizationContext _uiContext;
     private CancellationTokenSource? _autoClearCts;
+    private uint _ownedSequenceNumber;
     private bool _disposed;
 
     public bool LastCopyDisallowedHistory { get; private set; }
@@ -62,6 +63,7 @@ public sealed class ClipboardService : IDisposable
 
                 LastCopyDisallowedHistory = !options.IsAllowedInHistory;
                 LastCopyDisallowedRoaming = !options.IsRoamable;
+                _ownedSequenceNumber = Desktop.NativeMethods.GetClipboardSequenceNumber();
                 writtenAt = Stopwatch.GetTimestamp();
                 lastFailure = null;
                 // Transfer timer ownership only after Windows accepts the replacement.
@@ -113,13 +115,17 @@ public sealed class ClipboardService : IDisposable
 
     public void ClearNowIfMatches(string? expectedCode)
     {
-        CancelPendingAutoClear();
         if (_disposed || string.IsNullOrEmpty(expectedCode)) return;
 
         void ClearCore()
         {
             if (_disposed) return;
-            BackgroundWork.Run("Clear clipboard on lock", () => TryClearIfUnchangedAsync(expectedCode, CancellationToken.None, notifyElapsed: false));
+            BackgroundWork.Run("Clear clipboard on lock", async () =>
+            {
+                bool confirmedGone = await TryClearIfUnchangedAsync(expectedCode, CancellationToken.None, notifyElapsed: false);
+                if (confirmedGone)
+                    CancelPendingAutoClear();
+            });
         }
 
         if (SynchronizationContext.Current == _uiContext) ClearCore();
@@ -139,29 +145,68 @@ public sealed class ClipboardService : IDisposable
         _uiContext.Post(_ => BackgroundWork.Run("Clipboard auto-clear", () => TryClearIfUnchangedAsync(expectedCode, token, notifyElapsed: true)), null);
     }
 
-    private async Task TryClearIfUnchangedAsync(string expectedCode, CancellationToken token, bool notifyElapsed)
+    private async Task<bool> TryClearIfUnchangedAsync(string expectedCode, CancellationToken token, bool notifyElapsed)
     {
-        if (_disposed || token.IsCancellationRequested) return;
-        try
+        if (_disposed || token.IsCancellationRequested) return false;
+        uint expectedSeq = _ownedSequenceNumber;
+        bool confirmedGone = false;
+
+        for (int attempt = 0; attempt < Attempts; attempt++)
         {
-            DataPackageView content = Clipboard.GetContent();
-            if (content.Contains(StandardDataFormats.Text))
+            if (_disposed || token.IsCancellationRequested) return false;
+            try
             {
-                string current = await content.GetTextAsync();
-                if (!token.IsCancellationRequested &&
-                    string.Equals(current, expectedCode, StringComparison.Ordinal))
+                uint seqBefore = Desktop.NativeMethods.GetClipboardSequenceNumber();
+                if (expectedSeq != 0 && seqBefore != expectedSeq)
                 {
-                    Clipboard.Clear();
+                    confirmedGone = true;
+                    break;
                 }
+
+                DataPackageView content = Clipboard.GetContent();
+                if (!content.Contains(StandardDataFormats.Text))
+                {
+                    confirmedGone = true;
+                    break;
+                }
+
+                string current = await content.GetTextAsync();
+                if (token.IsCancellationRequested) return false;
+
+                if (!string.Equals(current, expectedCode, StringComparison.Ordinal))
+                {
+                    confirmedGone = true;
+                    break;
+                }
+
+                // Re-check sequence number right before Clear() to avoid erasing a newer item.
+                uint seqAfter = Desktop.NativeMethods.GetClipboardSequenceNumber();
+                if (seqAfter != seqBefore)
+                {
+                    confirmedGone = true;
+                    break;
+                }
+
+                Clipboard.Clear();
+                confirmedGone = true;
+                break;
             }
-        }
-        finally
-        {
-            if (notifyElapsed && !_disposed && !token.IsCancellationRequested)
+            catch (Exception) when (attempt < Attempts - 1)
             {
-                AutoClearElapsed?.Invoke(expectedCode);
+                await Task.Delay(RetryDelay, token);
+            }
+            catch (Exception)
+            {
+                return false;
             }
         }
+
+        if (confirmedGone && notifyElapsed && !_disposed && !token.IsCancellationRequested)
+        {
+            AutoClearElapsed?.Invoke(expectedCode);
+        }
+
+        return confirmedGone;
     }
 
     public void Dispose()

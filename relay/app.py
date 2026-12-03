@@ -42,6 +42,8 @@ _RATE_LIMIT_MAX = 10
 _RATE_LIMIT_WINDOW_SECONDS = 60.0
 _MAX_STREAMS_PER_SUB = 4
 _STREAM_QUEUE_MAXSIZE = 8
+_FLAP_WINDOW_SECONDS = 60.0
+_FLAP_REPLACEMENT_LIMIT = 6
 _WRITE_TOKEN_TTL_SECONDS = 90 * 24 * 60 * 60
 _READ_TOKEN_TTL_SECONDS = 30 * 24 * 60 * 60
 _TOKEN_TTL_SECONDS = _WRITE_TOKEN_TTL_SECONDS
@@ -233,20 +235,34 @@ class TokenStore:
         raw = json.loads(self._path.read_text(encoding="utf-8"))
         items = raw.get("tokens", []) if isinstance(raw, dict) else []
         now = float(self._clock())
-        self._tokens = [
-            rec
-            for item in items
-            if isinstance(item, dict)
-            for rec in (TokenRecord.from_dict(item),)
-            if rec.expires_at > now
-        ]
+        loaded: list[TokenRecord] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            rec = TokenRecord.from_dict(item)
+            if rec.role == "read":
+                capped_expiry = min(rec.expires_at, rec.created_at + _READ_TOKEN_TTL_SECONDS)
+                if capped_expiry != rec.expires_at:
+                    rec = TokenRecord(
+                        id=rec.id,
+                        sub=rec.sub,
+                        role=rec.role,
+                        label=rec.label,
+                        token_hash=rec.token_hash,
+                        created_at=rec.created_at,
+                        expires_at=capped_expiry,
+                    )
+            if rec.expires_at > now:
+                loaded.append(rec)
+        self._tokens = loaded
 
     def _prune_expired_locked(self, now: float) -> None:
         self._tokens = [token for token in self._tokens if token.expires_at > now]
 
-    def _persist_locked(self) -> None:
+    def _persist_locked(self, tokens: list[TokenRecord] | None = None) -> None:
+        target = self._tokens if tokens is None else tokens
         payload = json.dumps(
-            {"version": 1, "tokens": [token.to_dict() for token in self._tokens]},
+            {"version": 1, "tokens": [token.to_dict() for token in target]},
             indent=2,
             sort_keys=True,
         ).encode("utf-8")
@@ -283,13 +299,19 @@ class TokenStore:
             expires_at=now + ttl,
         )
         with self._lock:
-            self._prune_expired_locked(now)
-            active_for_sub = sum(1 for token in self._tokens if token.sub == sub)
+            pruned = [token for token in self._tokens if token.expires_at > now]
+            active_for_sub = sum(1 for token in pruned if token.sub == sub)
             if active_for_sub >= self.MAX_TOKENS_PER_SUB:
                 raise TokenLimitExceededError("maximum active tokens reached for user")
-            self._tokens.append(record)
-            self._persist_locked()
+            updated = [*pruned, record]
+            self._persist_locked(updated)
+            self._tokens = updated
         return record, plaintext
+
+    def active_ids(self) -> set[str]:
+        now = float(self._clock())
+        with self._lock:
+            return {token.id for token in self._tokens if token.expires_at > now}
 
     def list_for_sub(self, sub: str) -> list[TokenRecord]:
         with self._lock:
@@ -303,8 +325,9 @@ class TokenStore:
         with self._lock:
             for index, token in enumerate(self._tokens):
                 if token.id == token_id and token.sub == sub:
-                    self._tokens.pop(index)
-                    self._persist_locked()
+                    updated = [*self._tokens[:index], *self._tokens[index + 1 :]]
+                    self._persist_locked(updated)
+                    self._tokens = updated
                     return True
             return False
 
@@ -373,11 +396,15 @@ class OtpEvent:
         return f"event: otp\ndata: code={self.code}\ndata: source={self.source}\n\n"
 
 
+class StreamFlapError(Exception):
+    pass
+
+
 class _StreamSubscription:
     def __init__(self, *, sub: str, token_id: str) -> None:
         self.sub = sub
         self.token_id = token_id
-        self.queue: asyncio.Queue[OtpEvent | None] = asyncio.Queue(maxsize=_STREAM_QUEUE_MAXSIZE)
+        self.queue: asyncio.Queue[OtpEvent | str | None] = asyncio.Queue(maxsize=_STREAM_QUEUE_MAXSIZE)
         self.closed = False
 
     def publish(self, event: OtpEvent) -> None:
@@ -393,7 +420,7 @@ class _StreamSubscription:
         except asyncio.QueueFull:
             pass
 
-    def close(self) -> None:
+    def close(self, *, replaced: bool = False) -> None:
         if self.closed:
             return
         self.closed = True
@@ -402,6 +429,16 @@ class _StreamSubscription:
                 self.queue.get_nowait()
             except asyncio.QueueEmpty:
                 break
+        if replaced:
+            try:
+                self.queue.put_nowait("event: replaced\ndata: reason=superseded\n\n")
+            except asyncio.QueueFull:
+                pass
+            if self.queue.full():
+                try:
+                    self.queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
         try:
             self.queue.put_nowait(None)
         except asyncio.QueueFull:
@@ -411,18 +448,59 @@ class _StreamSubscription:
 class StreamBroker:
     """In-memory per-subject SSE fan-out broker."""
 
-    def __init__(self, *, max_streams_per_sub: int = _MAX_STREAMS_PER_SUB) -> None:
+    def __init__(
+        self,
+        *,
+        max_streams_per_sub: int = _MAX_STREAMS_PER_SUB,
+        flap_window_seconds: float = _FLAP_WINDOW_SECONDS,
+        flap_limit: int = _FLAP_REPLACEMENT_LIMIT,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._max_streams_per_sub = max_streams_per_sub
+        self._flap_window = flap_window_seconds
+        self._flap_limit = flap_limit
+        self._clock = clock
         self._by_sub: dict[str, set[_StreamSubscription]] = {}
+        self._replacements: dict[str, deque[float]] = {}
+
+    def _record_replacement(self, token_id: str) -> int:
+        now = float(self._clock())
+        cutoff = now - self._flap_window
+        for stale_id in [k for k, q in self._replacements.items() if k != token_id and (not q or q[-1] <= cutoff)]:
+            self._replacements.pop(stale_id, None)
+        bucket = self._replacements.setdefault(token_id, deque())
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        bucket.append(now)
+        return len(bucket)
+
+    def recent_replacements(self, token_id: str) -> int:
+        now = float(self._clock())
+        cutoff = now - self._flap_window
+        bucket = self._replacements.get(token_id)
+        if not bucket:
+            return 0
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        if not bucket:
+            self._replacements.pop(token_id, None)
+            return 0
+        return len(bucket)
 
     def subscribe(self, *, sub: str, token_id: str) -> _StreamSubscription | None:
         active = self._by_sub.setdefault(sub, set())
+        replaced_any = False
         # Enforce at most one live SSE stream per read token so a stolen token
         # cannot silently co-listen alongside the legitimate desktop listener.
         for existing in list(active):
             if existing.token_id == token_id:
-                existing.close()
+                existing.close(replaced=True)
                 active.discard(existing)
+                replaced_any = True
+        if replaced_any:
+            count = self._record_replacement(token_id)
+            if count >= self._flap_limit:
+                raise StreamFlapError("token stream flapping")
         if len(active) >= self._max_streams_per_sub:
             return None
         subscription = _StreamSubscription(sub=sub, token_id=token_id)
@@ -452,6 +530,7 @@ class StreamBroker:
             subscription.publish(event)
 
     def revoke_token(self, token_id: str) -> None:
+        self._replacements.pop(token_id, None)
         for sub, active in list(self._by_sub.items()):
             for subscription in list(active):
                 if subscription.token_id == token_id:
@@ -662,6 +741,7 @@ def _render_signed_in(
     suite: Any = None,
     minted: tuple[TokenRecord, str] | None = None,
     active_streams: dict[str, int] | None = None,
+    replacements: dict[str, int] | None = None,
     last_used: dict[str, float] | None = None,
 ) -> str:
     login_url = f"{base_path}/connections/login"
@@ -712,12 +792,15 @@ def _render_signed_in(
             revoke_url = f"{base_path}/tokens/{token.id}/revoke"
             expired_tag = " (expired)" if token.expires_at <= now else ""
             stream_count = (active_streams or {}).get(token.id, 0)
+            rep_count = (replacements or {}).get(token.id, 0)
             if token.role == "read":
                 status_text = f"{stream_count} active" if stream_count > 0 else "Idle"
+                if rep_count > 0:
+                    status_text = f"{status_text} ({rep_count} replaced)"
             else:
                 status_text = "—"
             used_ts = (last_used or {}).get(token.id)
-            last_used_text = _format_utc(used_ts) if used_ts is not None else "Never"
+            last_used_text = _format_utc(used_ts) if used_ts is not None else "—"
             parts.append(
                 "<tr>"
                 f"<td><code>{html.escape(token.id)}</code></td>"
@@ -765,7 +848,7 @@ def create_app(
     cfg.state_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
     token_store = TokenStore(cfg.state_dir, clock=wall_clock)
     rate_limiter = SlidingWindowRateLimiter(clock=mono_clock)
-    broker = StreamBroker()
+    broker = StreamBroker(clock=mono_clock)
     last_used: dict[str, float] = {}
     csrf_secret = secrets.token_bytes(32)
 
@@ -837,11 +920,19 @@ def create_app(
         except _InvalidPayloadError:
             return PlainTextResponse("invalid payload", status_code=400, headers={"Cache-Control": "no-store"})
 
+        # Re-verify after awaiting the request body so a token revoked or expired
+        # while the payload was in flight cannot publish an OTP or update last_used.
+        rechecked = token_store.verify(raw_token)
+        if rechecked is None or rechecked.id != record.id or rechecked.role != "write":
+            return PlainTextResponse("unauthorized", status_code=401, headers={"Cache-Control": "no-store"})
+
         last_used[record.id] = float(wall_clock())
         broker.publish(sub=record.sub, event=event)
         return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
     async def stream_otp(request: Request) -> Response:
+        if request.method == "HEAD":
+            return PlainTextResponse("method not allowed", status_code=405, headers={"Cache-Control": "no-store"})
         raw_token = _extract_bearer(request)
         if raw_token is None:
             return PlainTextResponse("unauthorized", status_code=401, headers={"Cache-Control": "no-store"})
@@ -851,14 +942,21 @@ def create_app(
         if record.role != "read":
             return PlainTextResponse("forbidden", status_code=403, headers={"Cache-Control": "no-store"})
 
-        subscription = broker.subscribe(sub=record.sub, token_id=record.id)
+        try:
+            subscription = broker.subscribe(sub=record.sub, token_id=record.id)
+        except StreamFlapError:
+            return PlainTextResponse(
+                "stream conflict: token flapping; check for duplicate listener or revoke token",
+                status_code=429,
+                headers={"Cache-Control": "no-store"},
+            )
         if subscription is None:
             return PlainTextResponse("too many streams", status_code=429, headers={"Cache-Control": "no-store"})
         last_used[record.id] = float(wall_clock())
 
         async def event_generator() -> AsyncIterator[str]:
             try:
-                while not subscription.closed:
+                while True:
                     remaining = record.expires_at - float(wall_clock())
                     if remaining <= 0:
                         break
@@ -872,9 +970,19 @@ def create_app(
                             break
                         yield ": keepalive\n\n"
                         continue
-                    if item is None or subscription.closed or record.expires_at <= float(wall_clock()):
+                    if item is None:
                         break
-                    yield item.format_sse()
+                    if isinstance(item, str):
+                        frame = item
+                        item = None
+                        yield frame
+                        continue
+                    if subscription.closed or record.expires_at <= float(wall_clock()):
+                        item = None
+                        break
+                    frame = item.format_sse()
+                    item = None
+                    yield frame
             finally:
                 subscription.close()
                 broker.unsubscribe(subscription)
@@ -894,11 +1002,20 @@ def create_app(
     def _active_streams_map(tokens: list[TokenRecord]) -> dict[str, int]:
         return {token.id: broker.active_streams_for_token(token.id) for token in tokens if token.role == "read"}
 
+    def _replacements_map(tokens: list[TokenRecord]) -> dict[str, int]:
+        return {token.id: broker.recent_replacements(token.id) for token in tokens if token.role == "read"}
+
+    def _prune_last_used() -> None:
+        valid = token_store.active_ids()
+        for stale_id in [key for key in last_used if key not in valid]:
+            last_used.pop(stale_id, None)
+
     async def home(request: Request) -> Response:
         person = auth.identity(request)
         if person is None:
             content = _render_signed_out(login_url)
         else:
+            _prune_last_used()
             sub = str(person["sub"])
             user_tokens = token_store.list_for_sub(sub)
             content = _render_signed_in(
@@ -909,6 +1026,7 @@ def create_app(
                 now=float(wall_clock()),
                 suite=_suite_for(request),
                 active_streams=_active_streams_map(user_tokens),
+                replacements=_replacements_map(user_tokens),
                 last_used=last_used,
             )
         return HTMLResponse(content, status_code=200, headers=PAGE_HEADERS)
@@ -951,6 +1069,7 @@ def create_app(
             suite=_suite_for(request),
             minted=(record, plaintext),
             active_streams=_active_streams_map(user_tokens),
+            replacements=_replacements_map(user_tokens),
             last_used=last_used,
         )
         return HTMLResponse(content, status_code=201, headers=PAGE_HEADERS)

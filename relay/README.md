@@ -8,8 +8,8 @@ A minimal, OIDC-agnostic Server-Sent Events (SSE) relay for forwarding 4–8 dig
 - **Least-privilege role-separated tokens**:
   - `write` tokens (for phones) can only call `POST /api/otp` (`403` on `/api/stream`).
   - `read` tokens (for desktop listeners) can only open `GET /api/stream` (`403` on `/api/otp`).
-  - Tokens expire after 90 days and are stored only as SHA-256 digests (`0600` atomic JSON in `<state_dir>/tokens.json`), verified with `hmac.compare_digest`.
-- **Immediate revocation**: revoking a `read` token in the web UI immediately closes any active SSE stream authenticated with that token.
+  - `write` tokens expire after 90 days and `read` tokens after 30 days; all tokens are stored only as SHA-256 digests (`0600` atomic JSON in `<state_dir>/tokens.json`), verified with `hmac.compare_digest`.
+- **Single-stream per read token & immediate revocation**: at most one live SSE stream is permitted per `read` token (a newer connect supersedes the prior stream with `event: replaced`, and rapid flapping is rate-limited with `429`). Revoking a `read` token in the web UI immediately closes any active SSE stream authenticated with that token.
 - **Per-subject isolation**: each signed-in OIDC `sub` can only view, mint, revoke, and stream its own tokens.
 - **Strict input & rate bounds**: 256-byte hard body limit (`413`), strict `^[0-9]{4,8}$` digit validation (`400`), 10 requests/minute per write token (`429`), and max 4 concurrent SSE streams per `sub` (`429`).
 

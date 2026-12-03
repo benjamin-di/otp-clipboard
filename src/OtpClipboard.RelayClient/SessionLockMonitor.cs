@@ -188,6 +188,46 @@ internal sealed class SessionLockMonitor : IDisposable
     [DllImport("wtsapi32.dll", SetLastError = true)]
     private static extern bool WTSUnRegisterSessionNotification(IntPtr hwnd);
 
+    [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool WTSQuerySessionInformation(
+        IntPtr hServer, int sessionId, int wtsInfoClass, out IntPtr ppBuffer, out uint pBytesReturned);
+
+    [DllImport("wtsapi32.dll")]
+    private static extern void WTSFreeMemory(IntPtr pMemory);
+
+    private const int WtsCurrentSession = -1;
+    private const int WtsSessionInfoEx = 25;
+    private const int WtsSessionStateLock = 0;
+
+    internal static bool IsCurrentSessionLocked()
+    {
+        if (!OperatingSystem.IsWindows())
+            return false;
+        IntPtr buffer = IntPtr.Zero;
+        try
+        {
+            if (!WTSQuerySessionInformation(IntPtr.Zero, WtsCurrentSession, WtsSessionInfoEx, out buffer, out uint bytes) ||
+                buffer == IntPtr.Zero || bytes < 16)
+            {
+                return false;
+            }
+            int level = Marshal.ReadInt32(buffer, 0);
+            if (level != 1)
+                return false;
+            int sessionFlags = Marshal.ReadInt32(buffer, 12);
+            return sessionFlags == WtsSessionStateLock;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            if (buffer != IntPtr.Zero)
+                WTSFreeMemory(buffer);
+        }
+    }
+
     private SessionLockMonitor(Action<bool> onLockChanged, Action<string>? log)
     {
         _onLockChanged = onLockChanged;
@@ -233,18 +273,26 @@ internal sealed class SessionLockMonitor : IDisposable
                 ClassName = _className,
             };
             if (RegisterClassEx(ref cls) == 0)
+            {
+                _log?.Invoke($"Warning: RegisterClassEx failed ({Marshal.GetLastWin32Error()}); lock-aware disconnect disabled.");
                 return;
+            }
             classRegistered = true;
 
             _hwnd = CreateWindowEx(
                 0, _className, "OTP Relay Session Monitor", 0,
                 0, 0, 0, 0, HwndMessage, IntPtr.Zero, module, IntPtr.Zero);
             if (_hwnd == IntPtr.Zero)
+            {
+                _log?.Invoke($"Warning: CreateWindowEx failed ({Marshal.GetLastWin32Error()}); lock-aware disconnect disabled.");
                 return;
+            }
 
             _wtsRegistered = WTSRegisterSessionNotification(_hwnd, NOTIFY_FOR_THIS_SESSION);
             if (!_wtsRegistered)
                 _log?.Invoke("Warning: WTSRegisterSessionNotification failed; lock-aware disconnect disabled.");
+            else if (IsCurrentSessionLocked())
+                _onLockChanged(true);
 
             _ready.Set();
 
@@ -257,15 +305,15 @@ internal sealed class SessionLockMonitor : IDisposable
         finally
         {
             _ready.Set();
-            if (_hwnd != IntPtr.Zero)
+            IntPtr hwnd = Interlocked.Exchange(ref _hwnd, IntPtr.Zero);
+            if (hwnd != IntPtr.Zero)
             {
                 if (_wtsRegistered)
                 {
-                    WTSUnRegisterSessionNotification(_hwnd);
+                    WTSUnRegisterSessionNotification(hwnd);
                     _wtsRegistered = false;
                 }
-                DestroyWindow(_hwnd);
-                _hwnd = IntPtr.Zero;
+                DestroyWindow(hwnd);
             }
             if (classRegistered)
                 UnregisterClass(_className, module);
@@ -286,12 +334,24 @@ internal sealed class SessionLockMonitor : IDisposable
 
         if (msg == WM_CLOSE)
         {
+            if (_wtsRegistered)
+            {
+                WTSUnRegisterSessionNotification(hwnd);
+                _wtsRegistered = false;
+            }
+            Interlocked.CompareExchange(ref _hwnd, IntPtr.Zero, hwnd);
             DestroyWindow(hwnd);
             return IntPtr.Zero;
         }
 
         if (msg == WM_DESTROY)
         {
+            if (_wtsRegistered)
+            {
+                WTSUnRegisterSessionNotification(hwnd);
+                _wtsRegistered = false;
+            }
+            Interlocked.CompareExchange(ref _hwnd, IntPtr.Zero, hwnd);
             PostQuitMessage(0);
             return IntPtr.Zero;
         }
@@ -303,7 +363,7 @@ internal sealed class SessionLockMonitor : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        IntPtr hwnd = _hwnd;
+        IntPtr hwnd = Volatile.Read(ref _hwnd);
         if (hwnd != IntPtr.Zero)
             PostMessage(hwnd, WM_CLOSE, UIntPtr.Zero, IntPtr.Zero);
         if (_thread.IsAlive && Thread.CurrentThread != _thread)

@@ -77,6 +77,8 @@ internal static class Program
         try
         {
             desktop.SessionLockChanged += monitor.SetSessionLocked;
+            if (NativeMethods.IsCurrentSessionLocked())
+                monitor.SetSessionLocked(true);
             monitor.StateChanged += () => desktop.UpdateTrayTooltip(FormatTrayStatus());
             monitor.CodeCopied += (code, source) =>
             {

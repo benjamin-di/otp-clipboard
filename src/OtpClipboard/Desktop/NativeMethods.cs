@@ -230,7 +230,32 @@ internal static class NativeMethods
     [DllImport("gdi32.dll")] internal static extern bool DeleteDC(IntPtr dc);
     [DllImport("gdi32.dll")] internal static extern IntPtr CreateCompatibleBitmap(IntPtr dc, int width, int height);
     [DllImport("gdi32.dll")] internal static extern bool BitBlt(IntPtr dc, int x, int y, int width, int height, IntPtr source, int sourceX, int sourceY, uint rop);
+    [DllImport("user32.dll")] internal static extern uint GetClipboardSequenceNumber();
     [DllImport("wtsapi32.dll", SetLastError = true)] internal static extern bool WTSRegisterSessionNotification(IntPtr hwnd, uint flags);
     [DllImport("wtsapi32.dll", SetLastError = true)] internal static extern bool WTSUnRegisterSessionNotification(IntPtr hwnd);
+    [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] internal static extern bool WTSQuerySessionInformation(IntPtr hServer, int sessionId, int wtsInfoClass, out IntPtr ppBuffer, out uint pBytesReturned);
+    [DllImport("wtsapi32.dll")] internal static extern void WTSFreeMemory(IntPtr pMemory);
+
+    internal static bool IsCurrentSessionLocked()
+    {
+        IntPtr buffer = IntPtr.Zero;
+        try
+        {
+            if (!WTSQuerySessionInformation(IntPtr.Zero, -1, 25, out buffer, out uint bytes) ||
+                buffer == IntPtr.Zero || bytes < 16)
+            {
+                return false;
+            }
+            return Marshal.ReadInt32(buffer, 0) == 1 && Marshal.ReadInt32(buffer, 12) == 0;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            if (buffer != IntPtr.Zero) WTSFreeMemory(buffer);
+        }
+    }
 
 }

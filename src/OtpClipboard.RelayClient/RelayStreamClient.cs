@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
@@ -21,6 +22,7 @@ internal sealed class RelayStreamClient
     public static readonly TimeSpan DefaultConnectTimeout = TimeSpan.FromSeconds(15);
     public static readonly TimeSpan DefaultInitialBackoff = TimeSpan.FromSeconds(1);
     public static readonly TimeSpan DefaultMaxBackoff = TimeSpan.FromSeconds(15);
+    public static readonly TimeSpan DefaultStableStreamDuration = TimeSpan.FromSeconds(10);
 
     private readonly Uri _streamUri;
     private readonly string _token;
@@ -30,6 +32,7 @@ internal sealed class RelayStreamClient
     private readonly TimeSpan _connectTimeout;
     private readonly TimeSpan _initialBackoff;
     private readonly TimeSpan _maxBackoff;
+    private readonly TimeSpan _stableStreamDuration;
     private readonly Action<string>? _log;
     private readonly SessionLockGate? _lockGate;
 
@@ -42,10 +45,11 @@ internal sealed class RelayStreamClient
         TimeSpan? initialBackoff = null,
         TimeSpan? maxBackoff = null,
         Action<string>? log = null,
-        SessionLockGate? lockGate = null)
+        SessionLockGate? lockGate = null,
+        TimeSpan? stableStreamDuration = null)
     {
         if (!RelayCredentialStore.TryNormalizeBaseUrl(baseUrl, out string? normalizedBase))
-            throw new ArgumentException("Base URL must be an absolute http:// or https:// address.", nameof(baseUrl));
+            throw new ArgumentException("Base URL must be an absolute https:// address (or http:// loopback).", nameof(baseUrl));
         if (string.IsNullOrWhiteSpace(token))
             throw new ArgumentException("Token must not be empty.", nameof(token));
 
@@ -57,6 +61,7 @@ internal sealed class RelayStreamClient
         _connectTimeout = connectTimeout ?? DefaultConnectTimeout;
         _initialBackoff = initialBackoff ?? DefaultInitialBackoff;
         _maxBackoff = maxBackoff ?? DefaultMaxBackoff;
+        _stableStreamDuration = stableStreamDuration ?? DefaultStableStreamDuration;
         _log = log;
         _lockGate = lockGate;
     }
@@ -98,7 +103,8 @@ internal sealed class RelayStreamClient
                 }
 
                 parser.Reset();
-                bool streamEstablished = false;
+                long streamStartedAt = 0;
+                bool streamStable = false;
                 CancellationToken lockToken = _lockGate?.LockToken ?? CancellationToken.None;
                 using var streamCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lockToken);
                 CancellationToken activeToken = streamCts.Token;
@@ -131,8 +137,7 @@ internal sealed class RelayStreamClient
                     }
                     else
                     {
-                        streamEstablished = true;
-                        consecutiveFailures = 0;
+                        streamStartedAt = Stopwatch.GetTimestamp();
                         _log?.Invoke($"Connected to {_streamUri}.");
 
                         await using Stream stream = await response.Content
@@ -167,6 +172,12 @@ internal sealed class RelayStreamClient
                                 await onOtpEvent(otpEvent, activeToken).ConfigureAwait(false);
                             }
                         }
+
+                        if (Stopwatch.GetElapsedTime(streamStartedAt) >= _stableStreamDuration)
+                        {
+                            streamStable = true;
+                            consecutiveFailures = 0;
+                        }
                     }
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -193,16 +204,20 @@ internal sealed class RelayStreamClient
                 if (_lockGate is not null && _lockGate.IsLocked)
                     continue;
 
-                TimeSpan delay = ComputeBackoffDelay(streamEstablished ? 0 : consecutiveFailures);
+                TimeSpan delay = ComputeBackoffDelay(streamStable ? 0 : consecutiveFailures);
                 consecutiveFailures++;
 
                 try
                 {
-                    await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+                    await Task.Delay(delay, activeToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
                     return RelayStopReason.Cancelled;
+                }
+                catch (OperationCanceledException) when (lockToken.IsCancellationRequested)
+                {
+                    continue;
                 }
             }
 

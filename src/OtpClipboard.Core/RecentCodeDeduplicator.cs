@@ -1,15 +1,20 @@
+using System.Security.Cryptography;
+using System.Text;
+
 namespace OtpClipboard.Core;
 
 /// <summary>
 /// Bounded sliding-window deduplicator shared across automatic notification sources
 /// (Phone Link UIA events, WPN database watcher, and UserNotificationListener)
-/// so a single OTP is never copied twice.
+/// so a single OTP is never copied twice. Keys are stored as per-process HMAC-SHA256
+/// digests so plaintext OTP digits never persist in memory.
 /// </summary>
 public sealed class RecentCodeDeduplicator
 {
     public static readonly TimeSpan DefaultWindow = TimeSpan.FromSeconds(20);
 
     private readonly object _gate = new();
+    private readonly byte[] _hmacKey = RandomNumberGenerator.GetBytes(32);
     private readonly TimeSpan _window;
     private TimeSpan _maxWindow;
     private readonly Dictionary<string, (TimeSpan ClaimedAt, TimeSpan ExpiresAt, long ClaimId)> _recent = new(StringComparer.Ordinal);
@@ -31,7 +36,7 @@ public sealed class RecentCodeDeduplicator
         if (resolvedWindow <= TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(window), "Deduplication window must be positive.");
         if (string.IsNullOrWhiteSpace(code)) return false;
-        string normalized = code.Trim();
+        string digest = ComputeKey(code.Trim());
 
         lock (_gate)
         {
@@ -39,14 +44,14 @@ public sealed class RecentCodeDeduplicator
                 _maxWindow = resolvedWindow;
 
             PruneLocked(now);
-            if (_recent.TryGetValue(normalized, out var existing) &&
+            if (_recent.TryGetValue(digest, out var existing) &&
                 (now < existing.ExpiresAt || now - existing.ClaimedAt < resolvedWindow))
             {
                 return false;
             }
 
             claimId = ++_nextClaimId;
-            _recent[normalized] = (now, now + resolvedWindow, claimId);
+            _recent[digest] = (now, now + resolvedWindow, claimId);
             return true;
         }
     }
@@ -54,12 +59,26 @@ public sealed class RecentCodeDeduplicator
     public void Release(string? code, long claimId)
     {
         if (claimId == 0 || string.IsNullOrWhiteSpace(code)) return;
-        string normalized = code.Trim();
+        string digest = ComputeKey(code.Trim());
 
         lock (_gate)
         {
-            if (_recent.TryGetValue(normalized, out var entry) && entry.ClaimId == claimId)
-                _recent.Remove(normalized);
+            if (_recent.TryGetValue(digest, out var entry) && entry.ClaimId == claimId)
+                _recent.Remove(digest);
+        }
+    }
+
+    private string ComputeKey(string normalized)
+    {
+        byte[] input = Encoding.UTF8.GetBytes(normalized);
+        try
+        {
+            byte[] hash = HMACSHA256.HashData(_hmacKey, input);
+            return Convert.ToHexString(hash);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(input);
         }
     }
 

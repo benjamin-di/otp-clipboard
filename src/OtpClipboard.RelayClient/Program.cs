@@ -7,6 +7,7 @@ namespace OtpClipboard.RelayClient;
 internal static class Program
 {
     private const int MaxTokenBytes = 1024;
+    private const string SingleInstanceMutexName = @"Local\OtpClipboard.RelayClient.SingleInstance.v1";
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
     private static async Task<int> Main(string[] args)
@@ -62,14 +63,10 @@ internal static class Program
 
         if (saveToken)
         {
-            if (urlArg is not null)
+            if (urlArg is not null && !RelayCredentialStore.TryNormalizeBaseUrl(urlArg, out _))
             {
-                if (!RelayCredentialStore.TryNormalizeBaseUrl(urlArg, out _))
-                {
-                    Console.Error.WriteLine("Error: --url must be an absolute http:// or https:// address.");
-                    return 1;
-                }
-                store.SaveUrl(urlArg);
+                Console.Error.WriteLine("Error: --url must be an absolute https:// address (or http:// loopback).");
+                return 1;
             }
 
             string? newToken = tokenFromStdin
@@ -82,7 +79,11 @@ internal static class Program
                 return 1;
             }
 
+            // Persist token before URL so an aborted/empty token input never pairs a new URL with an old token.
             store.SaveToken(newToken);
+            if (urlArg is not null)
+                store.SaveUrl(urlArg);
+
             Console.WriteLine($"Saved DPAPI-protected relay token to '{store.TokenPath}'.");
             if (urlArg is not null)
                 Console.WriteLine($"Saved relay URL to '{store.ConfigPath}'.");
@@ -122,6 +123,13 @@ internal static class Program
         {
             Console.Error.WriteLine("Error: no relay token found. Run with --save-token or pass --token-env <ENV_VAR>.");
             return 1;
+        }
+
+        using var instanceMutex = new Mutex(initiallyOwned: true, SingleInstanceMutexName, out bool createdNew);
+        if (!createdNew)
+        {
+            Console.Error.WriteLine("otp-relay-listen is already running for this user; exiting duplicate instance.");
+            return 0;
         }
 
         var pipeClient = new LocalBridgePipeClient(pipeName);
