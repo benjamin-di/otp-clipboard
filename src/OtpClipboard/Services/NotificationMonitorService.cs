@@ -1,0 +1,851 @@
+using System.Diagnostics;
+using System.Globalization;
+using OtpClipboard.Core;
+using Windows.UI.Notifications;
+using Windows.UI.Notifications.Management;
+
+namespace OtpClipboard.Services;
+
+/// <summary>
+/// Event-driven Windows UserNotificationListener monitor.
+/// Zero-disk-secret policy: notification text and OTPs live strictly in memory.
+/// Adapted from wzp100/OtpClipboard (MIT).
+/// </summary>
+public sealed class NotificationMonitorService : IDisposable
+{
+    private const int SeenCapacity = 512;
+    private const int PendingCapacity = 200;
+    internal static readonly TimeSpan FallbackDebounceDelay = TimeSpan.FromMilliseconds(25);
+    internal static readonly TimeSpan UiaDebounceDelay = TimeSpan.FromMilliseconds(15);
+    internal static readonly TimeSpan UiaPollFastInterval = TimeSpan.FromMilliseconds(300);
+    internal static readonly TimeSpan UiaPollBackoffInterval = TimeSpan.FromSeconds(2);
+    internal static readonly TimeSpan UiaPollErrorBackoffThreshold = TimeSpan.FromSeconds(5);
+
+    private readonly UserNotificationListener _listener = UserNotificationListener.Current;
+    private readonly ClipboardService _clipboard;
+    private readonly SynchronizationContext _uiContext;
+    private readonly CancellationTokenSource _shutdown = new();
+    private readonly HashSet<uint> _seen = [];
+    private readonly Queue<uint> _seenOrder = new();
+    private readonly object _fallbackGate = new();
+    private readonly SemaphoreSlim _phoneLinkReader = new(1, 1);
+    private readonly PhoneLinkNotificationReader _phoneLinkUia = new();
+    private FileSystemWatcher? _wpnWatcher;
+    private Timer? _fallbackTimer;
+    private Timer? _uiaDebounceTimer;
+    private Timer? _uiaPollTimer;
+    private long _fallbackEventAt;
+    private long _uiaEventAt;
+    private long _pollFailureStartedAt;
+    private volatile MonitoringSession? _session;
+    private bool _manualScanRunning;
+    private bool _pausedByUser;
+    private bool _disposed;
+
+    // Queues, dedupe and their owners share a lifetime. Late continuations from a
+    // stopped session cannot consume or unlock the resumed session's work.
+    private sealed class MonitoringSession
+    {
+        internal readonly DateTimeOffset StartedAt = DateTimeOffset.Now;
+        internal readonly PhoneLinkCardHistory Cards;
+        internal readonly RecentCodeDeduplicator RecentCodes = new();
+        internal readonly Queue<(UserNotification Notification, long EventAt)> Pending = new();
+        internal readonly CancellationTokenSource Stop = new();
+        internal readonly CancellationToken Token;
+        internal bool Processing;
+        internal bool Scanning;
+        internal long RescanPhoneLinkAt;
+        internal long RescanToastsAt;
+        internal string RescanTrigger = "UIA-WPN";
+        internal int RescanMaxCards = PhoneLinkNotificationReader.DefaultMaxCards;
+
+        internal MonitoringSession()
+        {
+            Cards = new(StartedAt);
+            Token = Stop.Token;
+        }
+    }
+
+    public NotificationMonitorService(SynchronizationContext uiContext, ClipboardService clipboard)
+    {
+        _uiContext = uiContext ?? throw new ArgumentNullException(nameof(uiContext));
+        _clipboard = clipboard ?? throw new ArgumentNullException(nameof(clipboard));
+    }
+
+    public event Action? StateChanged;
+    public event Action<string, string>? CodeCopied;
+    public TimeSpan? LastEventToClipboard { get; private set; }
+    public string? LastCopyTrigger { get; private set; }
+    public string? LastPopupOutcome { get; private set; }
+    private string _lastSource = "Windows";
+
+    public AppPreferences Preferences { get; private set; } = new();
+    public bool IsMonitoring => _session is not null;
+    public bool IsPaused => _pausedByUser;
+    public string? LastCopiedCode { get; private set; }
+    public string? LastCopiedMasked => LastCopiedCode is null ? null : OtpParser.Mask(LastCopiedCode);
+    public string LastStatusText { get; private set; } = "Starting…";
+
+    /// <summary>
+    /// Records whether the floating popup card succeeded or failed for the most recent copy.
+    /// Never includes OTP digits.
+    /// </summary>
+    public void RecordPopupOutcome(bool shown, string? failureReason = null)
+    {
+        LastPopupOutcome = shown
+            ? "Popup OK"
+            : string.IsNullOrWhiteSpace(failureReason)
+                ? "Popup failed"
+                : $"Popup failed ({failureReason})";
+        RaiseStateChanged();
+    }
+
+    /// <summary>
+    /// Returns a concise, secret-free diagnostic line for the tray tooltip and status header.
+    /// </summary>
+    public string? FormatDiagnosticSummary()
+    {
+        if (LastCopyTrigger is null && LastEventToClipboard is null && LastPopupOutcome is null)
+            return null;
+
+        var parts = new List<string>(3);
+        if (!string.IsNullOrEmpty(LastCopyTrigger)) parts.Add(LastCopyTrigger);
+        if (LastEventToClipboard is { } latency) parts.Add($"{latency.TotalMilliseconds:F0} ms");
+        if (!string.IsNullOrEmpty(LastPopupOutcome)) parts.Add(LastPopupOutcome);
+        return parts.Count == 0 ? null : string.Join(" · ", parts);
+    }
+
+    internal static TimeSpan ComputePollInterval(bool readSucceeded, bool phoneLinkRunning, TimeSpan consecutiveErrorDuration)
+    {
+        if (readSucceeded)
+            return UiaPollFastInterval;
+        if (!phoneLinkRunning || consecutiveErrorDuration >= UiaPollErrorBackoffThreshold)
+            return UiaPollBackoffInterval;
+        return UiaPollFastInterval;
+    }
+
+    public UserNotificationListenerAccessStatus AccessStatus
+    {
+        get
+        {
+            try { return _listener.GetAccessStatus(); }
+            catch { return UserNotificationListenerAccessStatus.Unspecified; }
+        }
+    }
+
+    public async Task InitializeAsync()
+    {
+        try
+        {
+            Preferences = await AppPreferences.LoadAsync();
+        }
+        catch (Exception ex)
+        {
+            BackgroundWork.Report("Load preferences", ex);
+            Preferences = new AppPreferences();
+        }
+
+        var status = AccessStatus;
+        if (status == UserNotificationListenerAccessStatus.Unspecified)
+        {
+            try
+            {
+                status = await _listener.RequestAccessAsync();
+            }
+            catch (Exception ex)
+            {
+                BackgroundWork.Report("Request notification access", ex);
+            }
+        }
+
+        RefreshAccess();
+    }
+
+    public void RefreshAccess()
+    {
+        if (_disposed) return;
+        var status = AccessStatus;
+        if (status == UserNotificationListenerAccessStatus.Allowed)
+        {
+            if (!_pausedByUser)
+            {
+                StartMonitoring();
+                LastStatusText = Preferences.PhoneLinkOnly
+                    ? "Listening (Phone Link)"
+                    : "Listening (All Apps)";
+            }
+            else
+            {
+                StopMonitoring();
+                LastStatusText = "Paused";
+            }
+        }
+        else
+        {
+            StopMonitoring();
+            LastStatusText = status == UserNotificationListenerAccessStatus.Denied
+                ? "Notification Access Denied"
+                : "Notification Access Required";
+        }
+
+        RaiseStateChanged();
+    }
+
+    public async Task<UserNotificationListenerAccessStatus> RequestAccessAsync()
+    {
+        UserNotificationListenerAccessStatus status;
+        try
+        {
+            status = await _listener.RequestAccessAsync();
+        }
+        catch (Exception ex)
+        {
+            BackgroundWork.Report("Request notification access", ex);
+            status = AccessStatus;
+        }
+
+        if (status == UserNotificationListenerAccessStatus.Denied)
+        {
+            // Open Windows Privacy > Notifications settings so the user can re-enable access.
+            try
+            {
+                Process.Start(new ProcessStartInfo("ms-settings:privacy-notifications")
+                {
+                    UseShellExecute = true,
+                });
+            }
+            catch (Exception ex) { BackgroundWork.Report("Open notification settings", ex); }
+        }
+
+        RefreshAccess();
+        return status;
+    }
+
+    public void TogglePause()
+    {
+        _pausedByUser = !_pausedByUser;
+        RefreshAccess();
+    }
+
+    public async Task SetPhoneLinkOnlyAsync(bool value)
+    {
+        Preferences.PhoneLinkOnly = value;
+        await SavePreferencesQuietlyAsync();
+        RefreshAccess();
+    }
+
+    public async Task SetShowPopupAsync(bool value)
+    {
+        Preferences.ShowPopup = value;
+        await SavePreferencesQuietlyAsync();
+        RaiseStateChanged();
+    }
+
+    public async Task SetAutoClearClipboardAsync(bool value)
+    {
+        Preferences.AutoClearClipboard = value;
+        if (!value) _clipboard.CancelPendingAutoClear();
+        await SavePreferencesQuietlyAsync();
+        RaiseStateChanged();
+    }
+
+    public async Task ScanCurrentNotificationsAsync()
+    {
+        if (_disposed || _manualScanRunning) return;
+        long scanAt = Stopwatch.GetTimestamp();
+        _manualScanRunning = true;
+        try
+        {
+            if (AccessStatus != UserNotificationListenerAccessStatus.Allowed)
+            {
+                await RequestAccessAsync();
+                if (AccessStatus != UserNotificationListenerAccessStatus.Allowed) return;
+            }
+
+            var rows = await ReadPhoneLinkAsync(_shutdown.Token);
+            if (_disposed) return;
+            bool unavailable = rows is null;
+            var newest = rows is null ? null : NotificationCode.NewestVisible(rows, CultureInfo.CurrentCulture);
+
+            try
+            {
+                var notifications = await _listener.GetNotificationsAsync(NotificationKinds.Toast);
+                foreach (var notification in notifications.OrderByDescending(n => n.CreationTime))
+                {
+                    newest = NotificationCode.Newest(newest, ReadCode(notification));
+                }
+            }
+            catch (Exception ex)
+            {
+                BackgroundWork.Report("Scan current toasts", ex);
+                unavailable = true;
+            }
+
+            if (_disposed || AccessStatus != UserNotificationListenerAccessStatus.Allowed) return;
+            if (newest is null)
+                LastStatusText = unavailable ? "Scan incomplete. Try again." : "No verification code found";
+            else
+                LastStatusText = await CopyCodeAsync(newest, showPopup: true, _shutdown.Token, scanAt, "Manual")
+                    ? "Verification code copied" : "Clipboard busy. Try again.";
+            RaiseStateChanged();
+        }
+        finally { _manualScanRunning = false; }
+    }
+
+    public async Task<bool> RecopyLastAsync()
+    {
+        if (string.IsNullOrEmpty(LastCopiedCode)) return false;
+
+        string code = LastCopiedCode;
+        return await CopyCodeAsync(new NotificationCode(code, null, _lastSource), true, _shutdown.Token, trigger: "Manual");
+    }
+
+    private void StartMonitoring()
+    {
+        if (_session is not null || _disposed) return;
+        var session = new MonitoringSession();
+        _session = session;
+        try { _listener.NotificationChanged += OnNotificationChanged; }
+        catch (Exception ex) { BackgroundWork.Report("Subscribe to notifications", ex); }
+        StartWpnWatcher(session);
+        StartUiaWatcher(session);
+        StartUiaPollTimer(session);
+        BackgroundWork.Run("Seed Phone Link cards", () => ScanAsync(session, seedOnly: true, trigger: "UIA-Seed"));
+    }
+
+    private void StopMonitoring()
+    {
+        var session = _session;
+        if (session is null) return;
+        _session = null;
+        StopUiaPollTimer();
+        StopUiaWatcher();
+        StopWpnWatcher();
+        try { _listener.NotificationChanged -= OnNotificationChanged; }
+        catch (Exception ex) { BackgroundWork.Report("Unsubscribe notifications", ex); }
+        session.Stop.Cancel();
+        session.Stop.Dispose();
+        session.Pending.Clear();
+    }
+
+    private void StartUiaPollTimer(MonitoringSession session)
+    {
+        lock (_fallbackGate)
+        {
+            if (_disposed) return;
+            _uiaPollTimer?.Dispose();
+            _pollFailureStartedAt = 0;
+            _uiaPollTimer = new Timer(_ =>
+            {
+                if (session != _session || _disposed) return;
+                long pollAt = Stopwatch.GetTimestamp();
+                _uiContext.Post(_ => BackgroundWork.Run("Phone Link UIA poll",
+                    () => PollPhoneLinkOnceAsync(session, pollAt)), null);
+            }, null, UiaPollFastInterval, Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    private void StopUiaPollTimer()
+    {
+        lock (_fallbackGate)
+        {
+            _pollFailureStartedAt = 0;
+            if (_uiaPollTimer is not null)
+            {
+                try { _uiaPollTimer.Dispose(); } catch { }
+                _uiaPollTimer = null;
+            }
+        }
+    }
+
+    private void ScheduleNextUiaPoll(MonitoringSession session, bool readSucceeded)
+    {
+        TimeSpan delay;
+        lock (_fallbackGate)
+        {
+            if (session != _session || _disposed || _uiaPollTimer is null) return;
+            if (readSucceeded)
+            {
+                _pollFailureStartedAt = 0;
+                delay = UiaPollFastInterval;
+            }
+            else
+            {
+                long now = Stopwatch.GetTimestamp();
+                if (_pollFailureStartedAt == 0) _pollFailureStartedAt = now;
+                TimeSpan errorDuration = Stopwatch.GetElapsedTime(_pollFailureStartedAt, now);
+                bool running = PhoneLinkNotificationReader.IsPhoneLinkProcessRunning();
+                delay = ComputePollInterval(readSucceeded: false, phoneLinkRunning: running, errorDuration);
+            }
+
+            try { _uiaPollTimer.Change(delay, Timeout.InfiniteTimeSpan); } catch { }
+        }
+    }
+
+    private async Task PollPhoneLinkOnceAsync(MonitoringSession session, long pollAt)
+    {
+        if (session != _session || _disposed) return;
+        if (session.Scanning || AccessStatus != UserNotificationListenerAccessStatus.Allowed)
+        {
+            ScheduleNextUiaPoll(session, readSucceeded: true);
+            return;
+        }
+
+        bool ok = false;
+        session.Scanning = true;
+        try
+        {
+            ok = await ScanPhoneLinkAsync(session, pollAt, "UIA-Poll", PhoneLinkNotificationReader.FastPollMaxCards);
+        }
+        finally
+        {
+            session.Scanning = false;
+        }
+
+        ScheduleNextUiaPoll(session, ok);
+
+        if (session == _session && (session.RescanPhoneLinkAt != 0 || session.RescanToastsAt != 0))
+        {
+            long rescanAt = session.RescanPhoneLinkAt != 0 ? session.RescanPhoneLinkAt : session.RescanToastsAt;
+            bool includeToasts = session.RescanToastsAt != 0;
+            string trigger = session.RescanTrigger;
+            int maxCards = session.RescanMaxCards;
+            session.RescanPhoneLinkAt = 0;
+            session.RescanToastsAt = 0;
+            await ScanAsync(session, includeToasts: includeToasts, eventAt: rescanAt, trigger: trigger, maxCards: maxCards);
+        }
+    }
+
+    private void StartUiaWatcher(MonitoringSession session)
+    {
+        lock (_fallbackGate)
+        {
+            if (_disposed) return;
+            _uiaDebounceTimer?.Dispose();
+            _uiaEventAt = 0;
+            _uiaDebounceTimer = new Timer(_ =>
+            {
+                long eventAt;
+                lock (_fallbackGate)
+                {
+                    if (session != _session) return;
+                    eventAt = _uiaEventAt;
+                    _uiaEventAt = 0;
+                }
+                _uiContext.Post(_ => BackgroundWork.Run("Phone Link UIA scan",
+                    () => ScanAsync(session, includeToasts: false, eventAt: eventAt, trigger: "UIA-Event")), null);
+            });
+        }
+
+        _phoneLinkUia.StartWatching(
+            onStructureChanged: eventAt =>
+            {
+                lock (_fallbackGate)
+                {
+                    if (session != _session || _disposed) return;
+                    _pollFailureStartedAt = 0;
+                    if (_uiaEventAt == 0) _uiaEventAt = eventAt;
+                    _uiaDebounceTimer?.Change(UiaDebounceDelay, Timeout.InfiniteTimeSpan);
+                }
+            },
+            onAttached: () =>
+            {
+                lock (_fallbackGate)
+                {
+                    if (session == _session && !_disposed)
+                    {
+                        _pollFailureStartedAt = 0;
+                        try { _uiaPollTimer?.Change(UiaPollFastInterval, Timeout.InfiniteTimeSpan); } catch { }
+                    }
+                }
+                long attachedAt = Stopwatch.GetTimestamp();
+                _uiContext.Post(_ => BackgroundWork.Run("Phone Link UIA attach scan",
+                    () => ScanAsync(session, includeToasts: false, eventAt: attachedAt, trigger: "UIA-Event")), null);
+            });
+    }
+
+    private void StopUiaWatcher()
+    {
+        _phoneLinkUia.StopWatching();
+        lock (_fallbackGate)
+        {
+            _uiaEventAt = 0;
+            if (_uiaDebounceTimer is not null)
+            {
+                try { _uiaDebounceTimer.Dispose(); } catch { }
+                _uiaDebounceTimer = null;
+            }
+        }
+    }
+
+    private void StartWpnWatcher(MonitoringSession session)
+    {
+        lock (_fallbackGate)
+        {
+            if (_wpnWatcher is not null || _disposed) return;
+            try
+            {
+                _fallbackTimer = new Timer(_ =>
+                {
+                    long eventAt;
+                    lock (_fallbackGate)
+                    {
+                        if (session != _session) return;
+                        eventAt = _fallbackEventAt;
+                        _fallbackEventAt = 0;
+                    }
+                    _uiContext.Post(_ => BackgroundWork.Run("Notification scan",
+                        () => ScanAsync(session, eventAt: eventAt, trigger: "UIA-WPN")), null);
+                });
+                string wpnDir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "Microsoft", "Windows", "Notifications");
+                if (!Directory.Exists(wpnDir)) return;
+
+                var watcher = new FileSystemWatcher(wpnDir, "wpndatabase.db*")
+                {
+                    NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.FileName,
+                    IncludeSubdirectories = false,
+                };
+                watcher.Changed += OnWpnDatabaseActivity;
+                watcher.Created += OnWpnDatabaseActivity;
+                watcher.Renamed += OnWpnDatabaseActivity;
+                _wpnWatcher = watcher;
+                watcher.EnableRaisingEvents = true;
+            }
+            catch (Exception ex)
+            {
+                BackgroundWork.Report("Start WPN watcher", ex);
+            }
+        }
+    }
+
+    private void StopWpnWatcher()
+    {
+        lock (_fallbackGate)
+        {
+            if (_wpnWatcher is not null)
+            {
+                try
+                {
+                    _wpnWatcher.EnableRaisingEvents = false;
+                    _wpnWatcher.Changed -= OnWpnDatabaseActivity;
+                    _wpnWatcher.Created -= OnWpnDatabaseActivity;
+                    _wpnWatcher.Renamed -= OnWpnDatabaseActivity;
+                    _wpnWatcher.Dispose();
+                }
+                catch { }
+                _wpnWatcher = null;
+            }
+
+            _fallbackEventAt = 0;
+            if (_fallbackTimer is not null)
+            {
+                try { _fallbackTimer.Dispose(); } catch { }
+                _fallbackTimer = null;
+            }
+        }
+    }
+
+    private void OnWpnDatabaseActivity(object sender, FileSystemEventArgs e)
+    {
+        lock (_fallbackGate)
+        {
+            if (sender == _wpnWatcher)
+                ScheduleFallback(Stopwatch.GetTimestamp());
+        }
+    }
+
+    // Called with _fallbackGate held. Include debounce time in the measurement.
+    private void ScheduleFallback(long eventAt)
+    {
+        if (_fallbackEventAt == 0) _fallbackEventAt = eventAt;
+        _fallbackTimer?.Change(FallbackDebounceDelay, Timeout.InfiniteTimeSpan);
+    }
+
+    private async Task ScanAsync(
+        MonitoringSession session,
+        bool seedOnly = false,
+        bool includeToasts = true,
+        long eventAt = 0,
+        string trigger = "UIA-WPN",
+        int maxCards = PhoneLinkNotificationReader.DefaultMaxCards)
+    {
+        if (session != _session) return;
+        if (eventAt == 0) eventAt = Stopwatch.GetTimestamp();
+        if (session.Scanning)
+        {
+            if (session.RescanPhoneLinkAt == 0)
+            {
+                session.RescanPhoneLinkAt = eventAt;
+                session.RescanTrigger = trigger;
+                session.RescanMaxCards = Math.Max(session.RescanMaxCards, maxCards);
+            }
+            if (includeToasts && !seedOnly && session.RescanToastsAt == 0) session.RescanToastsAt = eventAt;
+            return;
+        }
+
+        session.Scanning = true;
+        try
+        {
+            long phoneLinkAt = eventAt;
+            long toastsAt = includeToasts && !seedOnly ? eventAt : 0;
+            string currentTrigger = trigger;
+            int currentMaxCards = maxCards;
+            do
+            {
+                session.RescanPhoneLinkAt = 0;
+                session.RescanToastsAt = 0;
+                session.RescanMaxCards = PhoneLinkNotificationReader.DefaultMaxCards;
+                if (AccessStatus != UserNotificationListenerAccessStatus.Allowed) return;
+                var cards = ScanPhoneLinkAsync(session, phoneLinkAt, currentTrigger, currentMaxCards);
+                var toasts = toastsAt != 0 ? ScanToastsAsync(session, toastsAt) : Task.CompletedTask;
+                try { await Task.WhenAll(cards, toasts); }
+                catch (Exception ex) { BackgroundWork.Report("Notification scan", ex); }
+                seedOnly = false;
+                phoneLinkAt = session.RescanPhoneLinkAt;
+                toastsAt = session.RescanToastsAt;
+                currentTrigger = session.RescanTrigger;
+                currentMaxCards = session.RescanMaxCards;
+                if (phoneLinkAt == 0 && toastsAt != 0) phoneLinkAt = toastsAt;
+            } while (session == _session && (phoneLinkAt != 0 || toastsAt != 0));
+        }
+        finally { session.Scanning = false; }
+    }
+
+    private async Task<bool> ScanPhoneLinkAsync(MonitoringSession session, long eventAt, string trigger, int maxCards)
+    {
+        var rows = await ReadPhoneLinkAsync(session.Token, maxCards);
+        if (session != _session || AccessStatus != UserNotificationListenerAccessStatus.Allowed) return rows is not null;
+        var candidate = session.Cards.Observe(rows, CultureInfo.CurrentCulture);
+        if (candidate is not null)
+            await TryCopyAutomaticCodeAsync(session, candidate, showPopup: true, eventAt, trigger);
+        return rows is not null;
+    }
+
+    private async Task<IReadOnlyList<string>?> ReadPhoneLinkAsync(CancellationToken token, int maxCards = PhoneLinkNotificationReader.DefaultMaxCards)
+    {
+        // A hung provider retains its single worker until it actually exits, even if
+        // the caller times out or pauses. Never reuse a pre-resume snapshot.
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            await _phoneLinkReader.WaitAsync(deadline.Token);
+            var read = Task.Run(() =>
+            {
+                try { return _phoneLinkUia.ReadCards(maxCards); }
+                catch (Exception ex) { BackgroundWork.Report("Read Phone Link cards", ex); return null; }
+                finally { _phoneLinkReader.Release(); }
+            });
+            return await read.WaitAsync(deadline.Token);
+        }
+        catch (OperationCanceledException) { return null; }
+    }
+
+    private async Task ScanToastsAsync(MonitoringSession session, long eventAt)
+    {
+        var notifications = await _listener.GetNotificationsAsync(NotificationKinds.Toast);
+        foreach (var notification in notifications.OrderBy(n => n.CreationTime))
+            await QueueNotificationAsync(session, notification, eventAt);
+    }
+
+    private void OnNotificationChanged(UserNotificationListener sender, UserNotificationChangedEventArgs args)
+    {
+        var session = _session;
+        if (args.ChangeKind != UserNotificationChangedKind.Added || session is null) return;
+        long eventAt = Stopwatch.GetTimestamp();
+        uint id = args.UserNotificationId;
+        _uiContext.Post(_ => BackgroundWork.Run("Notification delivery", async () =>
+        {
+            if (session != _session || _seen.Contains(id)) return;
+            try
+            {
+                var notification = _listener.GetNotification(id);
+                if (notification is not null)
+                {
+                    await QueueNotificationAsync(session, notification, eventAt);
+                    return;
+                }
+            }
+            catch (Exception ex) { BackgroundWork.Report("Read WPN notification", ex); }
+            // The listener may fire before WPN commits its row.
+            lock (_fallbackGate)
+            {
+                if (session == _session)
+                    ScheduleFallback(eventAt);
+            }
+        }), null);
+    }
+
+    private async Task QueueNotificationAsync(MonitoringSession session, UserNotification notification, long eventAt)
+    {
+        if (session != _session || notification.CreationTime < session.StartedAt ||
+            !RememberNotification(notification.Id)) return;
+        if (session.Pending.Count >= PendingCapacity) session.Pending.Dequeue();
+        session.Pending.Enqueue((notification, eventAt));
+        if (session.Processing) return;
+        session.Processing = true;
+        try
+        {
+            while (session == _session && session.Pending.TryDequeue(out var next))
+            {
+                try
+                {
+                    var candidate = ReadCode(next.Notification);
+                    if (candidate is not null)
+                        await TryCopyAutomaticCodeAsync(session, candidate, DateTimeOffset.Now - next.Notification.CreationTime < TimeSpan.FromMinutes(2), next.EventAt, "Toast");
+                }
+                catch (OperationCanceledException) when (session.Token.IsCancellationRequested) { return; }
+                catch (Exception ex) { BackgroundWork.Report("Process notification", ex); }
+            }
+        }
+        finally { session.Processing = false; }
+    }
+
+    private NotificationCode? ReadCode(UserNotification notification)
+    {
+        string appId = notification.AppInfo?.AppUserModelId ?? string.Empty;
+        string family = notification.AppInfo?.PackageFamilyName ?? string.Empty;
+
+        bool phoneLink = NotificationSource.IsPhoneLink(family, appId);
+        if (Preferences.PhoneLinkOnly && !phoneLink)
+            return null;
+
+        string body = ReadText(notification);
+        string? code = OtpParser.Extract(body);
+        return code is null ? null : new NotificationCode(code, notification.CreationTime, phoneLink ? "Phone Link" : "Windows");
+    }
+
+    private async Task TryCopyAutomaticCodeAsync(MonitoringSession session, NotificationCode candidate, bool showPopup, long eventAt, string trigger)
+    {
+        if (session != _session) return;
+        TimeSpan now = Stopwatch.GetElapsedTime(0);
+        if (!session.RecentCodes.TryClaim(candidate.Code, now, out long claimId))
+            return;
+
+        bool copied = await CopyCodeAsync(candidate, showPopup, session.Token, eventAt, trigger);
+        if (!copied)
+            session.RecentCodes.Release(candidate.Code, claimId);
+    }
+
+    private Task<bool> CopyCodeAsync(
+        NotificationCode candidate,
+        bool showPopup,
+        CancellationToken token,
+        long eventAt = 0,
+        string trigger = "Toast")
+    {
+        // Both WinRT Clipboard and Win32 DesktopIntegration require the STA UI context.
+        if (SynchronizationContext.Current == _uiContext)
+            return CopyCodeOnUiThreadAsync(candidate, showPopup, token, eventAt, trigger);
+
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _uiContext.Post(_ => BackgroundWork.Run("Copy verification code", async () =>
+        {
+            try { tcs.TrySetResult(await CopyCodeOnUiThreadAsync(candidate, showPopup, token, eventAt, trigger)); }
+            catch (OperationCanceledException) { tcs.TrySetResult(false); }
+            catch (Exception ex) { tcs.TrySetException(ex); }
+        }), null);
+        return tcs.Task;
+    }
+
+    private async Task<bool> CopyCodeOnUiThreadAsync(
+        NotificationCode candidate,
+        bool showPopup,
+        CancellationToken token,
+        long eventAt,
+        string trigger)
+    {
+        var result = await _clipboard.TryCopyAsync(candidate.Code, Preferences.AutoClearClipboard, token, writtenAt =>
+        {
+            if (token.IsCancellationRequested) return;
+            if (eventAt != 0) LastEventToClipboard = Stopwatch.GetElapsedTime(eventAt, writtenAt);
+            LastCopyTrigger = trigger;
+            LastCopiedCode = candidate.Code;
+            _lastSource = candidate.Source;
+            if (Preferences.ShowPopup && showPopup)
+            {
+                RaiseCodeCopied(candidate.Code, candidate.Source);
+            }
+            else
+            {
+                LastPopupOutcome = !Preferences.ShowPopup
+                    ? "Popup disabled"
+                    : "Popup skipped (stale)";
+            }
+            RaiseStateChanged();
+        });
+        return result.Success && !token.IsCancellationRequested;
+    }
+
+    internal void RaiseCodeCopied(string code, string source)
+    {
+        if (_disposed) return;
+        void InvokeCore()
+        {
+            if (_disposed) return;
+            try
+            {
+                CodeCopied?.Invoke(code, source);
+            }
+            catch (Exception ex)
+            {
+                LastPopupOutcome = $"Popup failed ({ex.GetType().Name})";
+                BackgroundWork.Report("Show verification popup", ex);
+                RaiseStateChanged();
+            }
+        }
+
+        if (SynchronizationContext.Current == _uiContext) InvokeCore();
+        else _uiContext.Post(_ => InvokeCore(), null);
+    }
+
+    private bool RememberNotification(uint id)
+    {
+        if (!_seen.Add(id)) return false;
+        _seenOrder.Enqueue(id);
+        while (_seenOrder.Count > SeenCapacity)
+            _seen.Remove(_seenOrder.Dequeue());
+        return true;
+    }
+
+    private static string ReadText(UserNotification notification)
+    {
+        var visual = notification.Notification?.Visual;
+        if (visual is null) return string.Empty;
+
+        var binding = visual.GetBinding(KnownNotificationBindings.ToastGeneric)
+                      ?? visual.Bindings.FirstOrDefault();
+        if (binding is null) return string.Empty;
+        return string.Join(
+            "\n",
+            binding.GetTextElements()
+                .Select(e => e.Text)
+                .Where(t => !string.IsNullOrWhiteSpace(t)))
+            .Trim();
+    }
+
+    private async Task SavePreferencesQuietlyAsync()
+    {
+        try { await Preferences.SaveAsync(); }
+        catch (Exception ex) { BackgroundWork.Report("Save preferences", ex); }
+    }
+
+    private void RaiseStateChanged()
+    {
+        if (_disposed) return;
+        if (SynchronizationContext.Current == _uiContext) StateChanged?.Invoke();
+        else _uiContext.Post(_ => { if (!_disposed) StateChanged?.Invoke(); }, null);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        StopMonitoring();
+        _phoneLinkUia.Dispose();
+        try { _shutdown.Cancel(); } catch { }
+        _shutdown.Dispose();
+    }
+}

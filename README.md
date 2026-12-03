@@ -1,0 +1,52 @@
+# OTP Clipboard
+
+Lightweight, privacy-first Windows utility that watches incoming Windows notifications (Phone Link by default), extracts one-time verification codes (OTPs), copies them privately to the clipboard, and offers a hover-pausing floating paste card.
+
+Built with pure **.NET 8** (`net8.0-windows10.0.26100.0`) + WinRT + native Win32 — **zero WinUI 3 / Windows App Runtime dependency**.
+
+## Features
+
+- **Dual Notification Capture**:
+  - **Windows Toast Listener (`UserNotificationListener`)**: Captures incoming toast notifications directly in memory.
+  - **Low-Latency Cached Phone Link UIA**: Automatically captures badge-only iPhone SMS from Phone Link's notification feed (even when minimized) using cached UI Automation elements triggered on notification database updates, without opening conversations or scrolling.
+- **Multilingual OTP Extraction** (`OtpClipboard.Core`):
+  - Supports English, German/Swiss TAN (`TAN`, `mTAN`, `photoTAN`, `Bestätigungscode`, `Sicherheitscode`, `Einmalpasswort`, `Prüfcode`, `Freigabecode`), Simplified & Traditional Chinese (`验证码`/`驗證碼`, `一次性密码`/`一次性密碼`, `安全码`/`安全碼`, `短訊碼`, etc.), and French/Spanish/Portuguese (`code de vérification`, `código`).
+  - Handles standard 4–8 digit codes, Google `G-123456`, and hyphenated/spaced formats (`123-456`, `123 456`, `1234-5678`) normalized to digits.
+  - Contextual fallback for short SMS (<= 220 chars) with OTP phrasing (`use ... to`, `enter ...`, `don't share`, `expires in`, `valid for`, `is your`).
+  - Strict false-positive guards against currency amounts (`$`, `€`, `£`, `HKD`, `EUR`, `CHF`, `USD`, etc.), phone numbers, dates/times, >8-digit numbers, order IDs, card last-4 digits, and bare years (`1990`–`2099`).
+  - ReDoS-protected (250ms regex timeout, 16 KB input cap).
+- **Privacy-First Clipboard**:
+  - Copies with `IsAllowedInHistory = false` and `IsRoamable = false` (never enters Windows Clipboard History or cloud sync).
+  - Retries on transient `CLIPBRD_E_CANT_OPEN` locks.
+  - **Auto-Clear Clipboard (60s)** enabled by default — only clears if the clipboard still holds the exact OTP copied.
+  - **Zero-disk-secret policy**: notification text and OTPs are never written to disk; only boolean preferences are stored in `LocalFolder`.
+- **Native Win32 Tray & Floating Paste Card**:
+  - A non-activating floating paste card sits 16 logical pixels above the active monitor's work-area corner, showing the source and grouped digits for 20 seconds. Hovering pauses the countdown; switching windows or focusing an input keeps the card visible.
+  - Click the card to type the original digits into the currently focused window (modifier keys suppress typing). Use `×` or right-click to dismiss. **Test Popup Preview** shows a synthetic example without changing the clipboard.
+  - The tray status reports in-memory latency (milliseconds from notification event or manual scan to Windows accepting the clipboard write).
+  - Tray menu: status header, `Recopy <masked>`, `Grant Notification Access...`, `Scan Current Notifications`, `Phone Link Only`, `Floating Paste Card`, `Auto-Clear Clipboard (60s)`, `Start with Windows`, `Pause / Resume`, `Exit`.
+
+## Build, Test, and Install
+
+Requires Windows 10/11 with **Developer Mode** enabled (`Settings → System → For developers → Developer Mode`) and the **.NET 8 SDK**.
+
+```powershell
+# Run unit tests
+dotnet test -c Release -p:TreatWarningsAsErrors=true
+
+# Build, register packaged app (zero certificates, zero Admin), and launch
+.\scripts\install.ps1
+
+# Uninstall
+.\scripts\uninstall.ps1
+```
+
+On first launch, click **Allow** on the Windows Notification Access prompt so OTP Clipboard can read incoming Phone Link notifications.
+
+On startup and resume, the first accessible Phone Link feed establishes a baseline so older cards are not copied unexpectedly. Subsequent notification updates trigger a debounced in-memory scan for new codes. Choose **Scan Current Notifications** to copy the newest available code on demand.
+
+## Attribution & License
+
+Licensed under the [MIT License](LICENSE).
+
+The Win32 tray host, floating paste card, `UserNotificationListener` integration, clipboard retry logic, and `StartupTask` patterns are adapted from [wzp100/OtpClipboard](https://github.com/wzp100/OtpClipboard) (MIT License).
