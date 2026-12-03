@@ -193,4 +193,111 @@ public class NotificationMonitorAndPopupTests
         Assert.Contains("Popup failed (SetTimer failed)", summary);
         Assert.DoesNotContain("482910", summary);
     }
+
+    [Fact]
+    public void SessionLockWipesLastCopiedCodeAndRejectsBridgeIngestUntilUnlock()
+    {
+        Exception? failure = null;
+
+        var staThread = new Thread(() =>
+        {
+            try
+            {
+                using var dispatcher = new BackgroundDispatcher();
+                SynchronizationContext.SetSynchronizationContext(dispatcher);
+                using var clipboard = new ClipboardService(dispatcher);
+                using var monitor = new NotificationMonitorService(dispatcher, clipboard);
+                monitor.Preferences.ShowPopup = false;
+
+                Task work = Task.Run(async () =>
+                {
+                    string first = await monitor.IngestFromLocalBridgeAsync(new Core.LocalBridgeRequest("482910", null, "iPhone"));
+                    Assert.Equal(Core.LocalBridgeProtocol.ResponseOk, first);
+                    Assert.Equal("482910", monitor.LastCopiedCode);
+
+                    monitor.SetSessionLocked(true);
+                    Assert.True(monitor.IsSessionLocked);
+                    Assert.Null(monitor.LastCopiedCode);
+
+                    string whileLocked = await monitor.IngestFromLocalBridgeAsync(new Core.LocalBridgeRequest("739204", null, "iPhone"));
+                    Assert.Equal(Core.LocalBridgeProtocol.ResponsePaused, whileLocked);
+                    Assert.Null(monitor.LastCopiedCode);
+
+                    monitor.SetSessionLocked(false);
+                    Assert.False(monitor.IsSessionLocked);
+
+                    string afterUnlock = await monitor.IngestFromLocalBridgeAsync(new Core.LocalBridgeRequest("739204", null, "iPhone"));
+                    Assert.Equal(Core.LocalBridgeProtocol.ResponseOk, afterUnlock);
+                    Assert.Equal("739204", monitor.LastCopiedCode);
+                });
+
+                var deadline = DateTime.UtcNow.AddSeconds(10);
+                while (!work.IsCompleted && DateTime.UtcNow < deadline)
+                {
+                    dispatcher.Drain();
+                    Thread.Sleep(10);
+                }
+                dispatcher.Drain();
+                Assert.True(work.IsCompleted, "Session lock test timed out.");
+                work.GetAwaiter().GetResult();
+            }
+            catch (Exception ex)
+            {
+                failure = ex;
+            }
+        });
+
+        staThread.SetApartmentState(ApartmentState.STA);
+        staThread.Start();
+        Assert.True(staThread.Join(TimeSpan.FromSeconds(15)), "STA thread timed out.");
+        if (failure is not null)
+            throw failure;
+    }
+
+    [Fact]
+    public void AutoClearElapsedWipesLastCopiedCodeFromMemory()
+    {
+        Exception? failure = null;
+
+        var staThread = new Thread(() =>
+        {
+            try
+            {
+                using var dispatcher = new BackgroundDispatcher();
+                SynchronizationContext.SetSynchronizationContext(dispatcher);
+                using var clipboard = new ClipboardService(dispatcher, autoClearDelay: TimeSpan.FromMilliseconds(150));
+                using var monitor = new NotificationMonitorService(dispatcher, clipboard);
+                monitor.Preferences.ShowPopup = false;
+                monitor.Preferences.AutoClearClipboard = true;
+
+                Task work = Task.Run(async () =>
+                {
+                    string res = await monitor.IngestFromLocalBridgeAsync(new Core.LocalBridgeRequest("519304", null, "iPhone"));
+                    Assert.Equal(Core.LocalBridgeProtocol.ResponseOk, res);
+                    Assert.Equal("519304", monitor.LastCopiedCode);
+                });
+
+                var deadline = DateTime.UtcNow.AddSeconds(5);
+                while ((!work.IsCompleted || monitor.LastCopiedCode is not null) && DateTime.UtcNow < deadline)
+                {
+                    dispatcher.Drain();
+                    Thread.Sleep(15);
+                }
+
+                Assert.True(work.IsCompleted, "Ingest work timed out.");
+                work.GetAwaiter().GetResult();
+                Assert.Null(monitor.LastCopiedCode);
+            }
+            catch (Exception ex)
+            {
+                failure = ex;
+            }
+        });
+
+        staThread.SetApartmentState(ApartmentState.STA);
+        staThread.Start();
+        Assert.True(staThread.Join(TimeSpan.FromSeconds(10)), "STA thread timed out.");
+        if (failure is not null)
+            throw failure;
+    }
 }

@@ -45,6 +45,7 @@ public sealed class NotificationMonitorService : IDisposable
     private volatile MonitoringSession? _session;
     private bool _manualScanRunning;
     private bool _pausedByUser;
+    private bool _sessionLocked;
     private bool _disposed;
 
     // Queues, dedupe and their owners share a lifetime. Late continuations from a
@@ -82,6 +83,7 @@ public sealed class NotificationMonitorService : IDisposable
         _localBridgePipeName = string.IsNullOrWhiteSpace(localBridgePipeName)
             ? LocalBridgeProtocol.DefaultPipeName
             : localBridgePipeName.Trim();
+        _clipboard.AutoClearElapsed += OnClipboardAutoClearElapsed;
     }
 
     internal bool IsLocalBridgeRunning
@@ -105,6 +107,7 @@ public sealed class NotificationMonitorService : IDisposable
     public AppPreferences Preferences { get; private set; } = new();
     public bool IsMonitoring => _session is not null;
     public bool IsPaused => _pausedByUser;
+    public bool IsSessionLocked => _sessionLocked;
     public string? LastCopiedCode { get; private set; }
     public string? LastCopiedMasked => LastCopiedCode is null ? null : OtpParser.Mask(LastCopiedCode);
     public string LastStatusText { get; private set; } = "Starting…";
@@ -191,7 +194,12 @@ public sealed class NotificationMonitorService : IDisposable
         var status = AccessStatus;
         if (status == UserNotificationListenerAccessStatus.Allowed)
         {
-            if (!_pausedByUser)
+            if (_sessionLocked)
+            {
+                StopMonitoring();
+                LastStatusText = "Locked";
+            }
+            else if (!_pausedByUser)
             {
                 StartMonitoring();
                 LastStatusText = Preferences.PhoneLinkOnly
@@ -251,6 +259,29 @@ public sealed class NotificationMonitorService : IDisposable
         RefreshAccess();
     }
 
+    public void SetSessionLocked(bool locked)
+    {
+        if (_disposed || _sessionLocked == locked) return;
+        _sessionLocked = locked;
+        if (locked)
+        {
+            string? previousCode = LastCopiedCode;
+            LastCopiedCode = null;
+            _clipboard.ClearNowIfMatches(previousCode);
+        }
+        RefreshAccess();
+    }
+
+    private void OnClipboardAutoClearElapsed(string clearedCode)
+    {
+        if (_disposed) return;
+        if (string.Equals(LastCopiedCode, clearedCode, StringComparison.Ordinal))
+        {
+            LastCopiedCode = null;
+            RaiseStateChanged();
+        }
+    }
+
     public async Task SetPhoneLinkOnlyAsync(bool value)
     {
         Preferences.PhoneLinkOnly = value;
@@ -289,7 +320,7 @@ public sealed class NotificationMonitorService : IDisposable
         long eventAt = Stopwatch.GetTimestamp();
 
         if (_disposed) return LocalBridgeProtocol.ResponseRejected;
-        if (IsPaused) return LocalBridgeProtocol.ResponsePaused;
+        if (IsPaused || _sessionLocked) return LocalBridgeProtocol.ResponsePaused;
 
         string code;
         if (!string.IsNullOrWhiteSpace(request.Text))
@@ -962,6 +993,8 @@ public sealed class NotificationMonitorService : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _clipboard.AutoClearElapsed -= OnClipboardAutoClearElapsed;
+        LastCopiedCode = null;
         lock (_bridgeGate)
         {
             StopLocalBridgeServerLocked();

@@ -126,6 +126,8 @@ internal static class Program
 
         var pipeClient = new LocalBridgePipeClient(pipeName);
         using var cts = new CancellationTokenSource();
+        using var lockGate = new SessionLockGate();
+        using var lockMonitor = SessionLockMonitor.TryStart(lockGate.SetLocked, msg => Console.Error.WriteLine(msg));
         Console.CancelKeyPress += (_, e) =>
         {
             e.Cancel = true;
@@ -135,7 +137,8 @@ internal static class Program
         var streamClient = new RelayStreamClient(
             baseUrl: normalizedUrl,
             token: token,
-            log: msg => Console.Error.WriteLine(msg));
+            log: msg => Console.Error.WriteLine(msg),
+            lockGate: lockGate);
 
         RelayStopReason reason = await streamClient.RunAsync(async (otpEvent, ct) =>
         {

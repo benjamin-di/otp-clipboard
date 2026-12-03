@@ -42,7 +42,9 @@ _RATE_LIMIT_MAX = 10
 _RATE_LIMIT_WINDOW_SECONDS = 60.0
 _MAX_STREAMS_PER_SUB = 4
 _STREAM_QUEUE_MAXSIZE = 8
-_TOKEN_TTL_SECONDS = 90 * 24 * 60 * 60
+_WRITE_TOKEN_TTL_SECONDS = 90 * 24 * 60 * 60
+_READ_TOKEN_TTL_SECONDS = 30 * 24 * 60 * 60
+_TOKEN_TTL_SECONDS = _WRITE_TOKEN_TTL_SECONDS
 _DEFAULT_KEEPALIVE_SECONDS = 25.0
 _VALID_ROLES = frozenset({"write", "read"})
 
@@ -269,6 +271,7 @@ class TokenStore:
         if role not in _VALID_ROLES:
             raise ValueError(f"Invalid role: {role!r}")
         now = float(self._clock())
+        ttl = _READ_TOKEN_TTL_SECONDS if role == "read" else _WRITE_TOKEN_TTL_SECONDS
         plaintext = secrets.token_urlsafe(32)
         record = TokenRecord(
             id=f"tok_{secrets.token_urlsafe(12)}",
@@ -277,7 +280,7 @@ class TokenStore:
             label=_sanitize_label(label, role),
             token_hash=_sha256_hex(plaintext),
             created_at=now,
-            expires_at=now + _TOKEN_TTL_SECONDS,
+            expires_at=now + ttl,
         )
         with self._lock:
             self._prune_expired_locked(now)
@@ -414,11 +417,25 @@ class StreamBroker:
 
     def subscribe(self, *, sub: str, token_id: str) -> _StreamSubscription | None:
         active = self._by_sub.setdefault(sub, set())
+        # Enforce at most one live SSE stream per read token so a stolen token
+        # cannot silently co-listen alongside the legitimate desktop listener.
+        for existing in list(active):
+            if existing.token_id == token_id:
+                existing.close()
+                active.discard(existing)
         if len(active) >= self._max_streams_per_sub:
             return None
         subscription = _StreamSubscription(sub=sub, token_id=token_id)
         active.add(subscription)
         return subscription
+
+    def active_streams_for_token(self, token_id: str) -> int:
+        count = 0
+        for active in self._by_sub.values():
+            for subscription in active:
+                if subscription.token_id == token_id and not subscription.closed:
+                    count += 1
+        return count
 
     def unsubscribe(self, subscription: _StreamSubscription) -> None:
         active = self._by_sub.get(subscription.sub)
@@ -605,7 +622,8 @@ def _render_snippets(endpoint_base: str, role: str, plaintext: str) -> str:
             f"<pre><code>{html.escape(curl_snippet)}</code></pre></div>"
         )
     listen_snippet = (
-        f"otp-relay-listen --url '{endpoint_base}' --token '{plaintext}'"
+        f"otp-relay-listen --url '{endpoint_base}' --save-token\n"
+        "otp-relay-listen"
     )
     curl_stream = (
         f"curl -N -H 'Authorization: Bearer {plaintext}' '{endpoint_base}/api/stream'"
@@ -643,6 +661,8 @@ def _render_signed_in(
     now: float,
     suite: Any = None,
     minted: tuple[TokenRecord, str] | None = None,
+    active_streams: dict[str, int] | None = None,
+    last_used: dict[str, float] | None = None,
 ) -> str:
     login_url = f"{base_path}/connections/login"
     logout_url = f"{base_path}/connections/logout"
@@ -685,17 +705,26 @@ def _render_signed_in(
     else:
         parts.append(
             '<table class="otp-table"><thead><tr>'
-            "<th>ID</th><th>Role</th><th>Label</th><th>Created</th><th>Expires</th><th></th>"
+            "<th>ID</th><th>Role</th><th>Label</th><th>Status</th><th>Last used</th><th>Created</th><th>Expires</th><th></th>"
             "</tr></thead><tbody>"
         )
         for token in tokens:
             revoke_url = f"{base_path}/tokens/{token.id}/revoke"
             expired_tag = " (expired)" if token.expires_at <= now else ""
+            stream_count = (active_streams or {}).get(token.id, 0)
+            if token.role == "read":
+                status_text = f"{stream_count} active" if stream_count > 0 else "Idle"
+            else:
+                status_text = "—"
+            used_ts = (last_used or {}).get(token.id)
+            last_used_text = _format_utc(used_ts) if used_ts is not None else "Never"
             parts.append(
                 "<tr>"
                 f"<td><code>{html.escape(token.id)}</code></td>"
                 f'<td><span class="otp-badge">{html.escape(token.role)}</span></td>'
                 f"<td>{html.escape(token.label)}</td>"
+                f"<td>{html.escape(status_text)}</td>"
+                f"<td>{html.escape(last_used_text)}</td>"
                 f"<td>{html.escape(_format_utc(token.created_at))}</td>"
                 f"<td>{html.escape(_format_utc(token.expires_at) + expired_tag)}</td>"
                 f'<td><form class="otp-inline" method="post" action="{html.escape(revoke_url, quote=True)}">'
@@ -737,6 +766,7 @@ def create_app(
     token_store = TokenStore(cfg.state_dir, clock=wall_clock)
     rate_limiter = SlidingWindowRateLimiter(clock=mono_clock)
     broker = StreamBroker()
+    last_used: dict[str, float] = {}
     csrf_secret = secrets.token_bytes(32)
 
     if auth is None:
@@ -807,6 +837,7 @@ def create_app(
         except _InvalidPayloadError:
             return PlainTextResponse("invalid payload", status_code=400, headers={"Cache-Control": "no-store"})
 
+        last_used[record.id] = float(wall_clock())
         broker.publish(sub=record.sub, event=event)
         return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
@@ -823,6 +854,7 @@ def create_app(
         subscription = broker.subscribe(sub=record.sub, token_id=record.id)
         if subscription is None:
             return PlainTextResponse("too many streams", status_code=429, headers={"Cache-Control": "no-store"})
+        last_used[record.id] = float(wall_clock())
 
         async def event_generator() -> AsyncIterator[str]:
             try:
@@ -859,19 +891,25 @@ def create_app(
             },
         )
 
+    def _active_streams_map(tokens: list[TokenRecord]) -> dict[str, int]:
+        return {token.id: broker.active_streams_for_token(token.id) for token in tokens if token.role == "read"}
+
     async def home(request: Request) -> Response:
         person = auth.identity(request)
         if person is None:
             content = _render_signed_out(login_url)
         else:
             sub = str(person["sub"])
+            user_tokens = token_store.list_for_sub(sub)
             content = _render_signed_in(
                 base_path=base_path,
                 endpoint_base=endpoint_base,
-                tokens=token_store.list_for_sub(sub),
+                tokens=user_tokens,
                 csrf_token=_csrf_token(request, sub),
                 now=float(wall_clock()),
                 suite=_suite_for(request),
+                active_streams=_active_streams_map(user_tokens),
+                last_used=last_used,
             )
         return HTMLResponse(content, status_code=200, headers=PAGE_HEADERS)
 
@@ -903,14 +941,17 @@ def create_app(
             record, plaintext = token_store.mint(sub=sub, role=role, label=label)
         except TokenLimitExceededError:
             return PlainTextResponse("too many active tokens", status_code=409, headers=PAGE_HEADERS)
+        user_tokens = token_store.list_for_sub(sub)
         content = _render_signed_in(
             base_path=base_path,
             endpoint_base=endpoint_base,
-            tokens=token_store.list_for_sub(sub),
+            tokens=user_tokens,
             csrf_token=_csrf_token(request, sub),
             now=float(wall_clock()),
             suite=_suite_for(request),
             minted=(record, plaintext),
+            active_streams=_active_streams_map(user_tokens),
+            last_used=last_used,
         )
         return HTMLResponse(content, status_code=201, headers=PAGE_HEADERS)
 
@@ -937,6 +978,7 @@ def create_app(
 
         broker.revoke_token(token_id)
         rate_limiter.drop(token_id)
+        last_used.pop(token_id, None)
         return RedirectResponse(f"{base_path}/", status_code=303, headers={"Cache-Control": "no-store"})
 
     routes: list[BaseRoute] = [

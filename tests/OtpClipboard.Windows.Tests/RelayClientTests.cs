@@ -261,6 +261,86 @@ public class RelayClientTests
         Assert.Contains(logs, l => l.Contains("401", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public async Task StreamClientDisconnectsOnSessionLockAndReconnectsOnUnlock()
+    {
+        int connectionCount = 0;
+        var firstConnected = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstClosed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondReceived = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var receivedCodes = new List<string>();
+
+        await using var server = new LoopbackSseServer(async (ctx, ct) =>
+        {
+            int attempt = Interlocked.Increment(ref connectionCount);
+            await ctx.WriteHeadersAsync(200, "OK", "text/event-stream", ct);
+            if (attempt == 1)
+            {
+                await ctx.WriteChunkAsync("event: otp\ndata: code=111222\ndata: source=iPhone\n\n", ct);
+                firstConnected.TrySetResult(true);
+                try
+                {
+                    // Wait until client disconnects on lock (detected via write/read EOF).
+                    while (!ct.IsCancellationRequested)
+                    {
+                        await Task.Delay(50, ct);
+                        await ctx.WriteChunkAsync(": keepalive\n\n", ct);
+                    }
+                }
+                catch (Exception)
+                {
+                    firstClosed.TrySetResult(true);
+                }
+            }
+            else
+            {
+                await ctx.WriteChunkAsync("event: otp\ndata: code=333444\ndata: source=iPhone\n\n", ct);
+                try
+                {
+                    await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+                }
+                catch (OperationCanceledException)
+                {
+                }
+            }
+        });
+
+        using var lockGate = new SessionLockGate();
+        using var runCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var client = new RelayStreamClient(
+            baseUrl: server.BaseUrl,
+            token: "lock-test-token",
+            readTimeout: TimeSpan.FromSeconds(5),
+            initialBackoff: TimeSpan.FromMilliseconds(50),
+            maxBackoff: TimeSpan.FromMilliseconds(150),
+            lockGate: lockGate);
+
+        Task<RelayStopReason> runTask = client.RunAsync((evt, _) =>
+        {
+            receivedCodes.Add(evt.Code);
+            if (evt.Code == "333444")
+            {
+                secondReceived.TrySetResult(true);
+                runCts.Cancel();
+            }
+            return Task.CompletedTask;
+        }, runCts.Token);
+
+        Assert.True(await firstConnected.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+
+        // Lock session -> active SSE connection must close promptly and stay disconnected.
+        lockGate.SetLocked(true);
+        Assert.True(await firstClosed.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        await Task.Delay(150);
+        Assert.Equal(1, Volatile.Read(ref connectionCount));
+
+        // Unlock session -> reconnects immediately and receives the next OTP.
+        lockGate.SetLocked(false);
+        Assert.True(await secondReceived.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(RelayStopReason.Cancelled, await runTask.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(new[] { "111222", "333444" }, receivedCodes);
+    }
+
     private sealed class LoopbackSseServer : IAsyncDisposable
     {
         private readonly TcpListener _listener;

@@ -76,6 +76,7 @@ internal static class Program
         desktop = new DesktopIntegration(hostWindow.Handle, actions);
         try
         {
+            desktop.SessionLockChanged += monitor.SetSessionLocked;
             monitor.StateChanged += () => desktop.UpdateTrayTooltip(FormatTrayStatus());
             monitor.CodeCopied += (code, source) =>
             {

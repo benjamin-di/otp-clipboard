@@ -59,7 +59,7 @@ internal sealed class DesktopIntegration : IDisposable
     private GCHandle _nativeRoot;
     private IntPtr _host, _popup, _icon;
     private uint _taskbarCreated;
-    private bool _classRegistered, _trayV4, _disposed, _placing, _menuOpen;
+    private bool _classRegistered, _trayV4, _wtsRegistered, _disposed, _placing, _menuOpen;
     private bool _visible, _pressed, _hover, _closeHover, _pressedClose, _roundedByDwm;
     private string _code = string.Empty, _display = string.Empty, _source = string.Empty;
     private bool _lightTheme, _highContrast;
@@ -70,6 +70,7 @@ internal sealed class DesktopIntegration : IDisposable
     private PopupCountdown _countdown = new(TimeProvider.System);
     private PopupFonts? _fonts;
 
+    public event Action<bool>? SessionLockChanged;
     public bool IsTrayAvailable { get; private set; }
     internal bool IsPopupVisible => _visible && _popup != IntPtr.Zero && IsWindowVisible(_popup);
 
@@ -130,6 +131,7 @@ internal sealed class DesktopIntegration : IDisposable
             }
 
             ChangeWindowMessageFilterEx(_host, _taskbarCreated, 1, IntPtr.Zero);
+            _wtsRegistered = WTSRegisterSessionNotification(_host, NOTIFY_FOR_THIS_SESSION);
             _icon = LoadImage(
                 IntPtr.Zero,
                 Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico"),
@@ -524,6 +526,20 @@ internal sealed class DesktopIntegration : IDisposable
                     AddTrayIcon();
                     return IntPtr.Zero;
                 }
+                if (message == WM_WTSSESSION_CHANGE)
+                {
+                    uint change = unchecked((uint)wp.ToUInt64());
+                    if (change == WTS_SESSION_LOCK)
+                    {
+                        DismissCore();
+                        SessionLockChanged?.Invoke(true);
+                    }
+                    else if (change == WTS_SESSION_UNLOCK)
+                    {
+                        SessionLockChanged?.Invoke(false);
+                    }
+                    return IntPtr.Zero;
+                }
                 if (message == WM_APP_TRAY)
                 {
                     uint notification = _trayV4 ? (uint)(lp.ToInt64() & 0xFFFF) : unchecked((uint)lp.ToInt64());
@@ -775,6 +791,11 @@ internal sealed class DesktopIntegration : IDisposable
         if (_menuOpen) EndMenu();
         if (_host != IntPtr.Zero)
         {
+            if (_wtsRegistered)
+            {
+                WTSUnRegisterSessionNotification(_host);
+                _wtsRegistered = false;
+            }
             var data = TrayData();
             Shell_NotifyIcon(NIM_DELETE, ref data);
         }

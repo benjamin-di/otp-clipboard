@@ -614,14 +614,17 @@ def test_max_4_concurrent_streams_per_sub(tmp_path: Path) -> None:
     async def scenario() -> None:
         async with run_live_server(asgi_app) as base_url:
             async with httpx.AsyncClient(base_url=base_url, timeout=5.0) as client:
-                _rid, read_tok = await _mint_via_ui(client, sid="sid-alice", role="read")
+                tokens = [
+                    (await _mint_via_ui(client, sid="sid-alice", role="read", label=f"Laptop {i}"))[1]
+                    for i in range(5)
+                ]
                 opened: list[asyncio.Event] = []
                 tasks: list[asyncio.Task[None]] = []
 
-                async def hold_stream(ready: asyncio.Event) -> None:
+                async def hold_stream(tok: str, ready: asyncio.Event) -> None:
                     try:
                         async with client.stream(
-                            "GET", "/api/stream", headers={"Authorization": f"Bearer {read_tok}"}
+                            "GET", "/api/stream", headers={"Authorization": f"Bearer {tok}"}
                         ) as resp:
                             assert resp.status_code == 200
                             ready.set()
@@ -630,15 +633,15 @@ def test_max_4_concurrent_streams_per_sub(tmp_path: Path) -> None:
                     except asyncio.CancelledError:
                         return
 
-                for _ in range(4):
+                for tok in tokens[:4]:
                     ev = asyncio.Event()
                     opened.append(ev)
-                    tasks.append(asyncio.create_task(hold_stream(ev)))
+                    tasks.append(asyncio.create_task(hold_stream(tok, ev)))
 
                 await asyncio.gather(*(asyncio.wait_for(ev.wait(), timeout=2.0) for ev in opened))
 
-                # 5th concurrent stream for the same sub -> 429
-                fifth = await client.get("/api/stream", headers={"Authorization": f"Bearer {read_tok}"})
+                # 5th concurrent stream (distinct read token) for the same sub -> 429
+                fifth = await client.get("/api/stream", headers={"Authorization": f"Bearer {tokens[4]}"})
                 assert fifth.status_code == 429
 
                 for task in tasks:
@@ -896,3 +899,77 @@ def test_trailing_slash_on_api_routes_returns_404_not_307(tmp_path: Path) -> Non
             assert r2.status_code == 404
 
     _run(scenario())
+
+
+def test_same_read_token_replaces_existing_stream_and_ui_shows_activity(tmp_path: Path) -> None:
+    clock = FakeClock()
+    asgi_app, auth, _clock, _state = _build_app(tmp_path, clock=clock, keepalive_seconds=0.1)
+    auth.register_session("sid-alice", "sub-alice")
+
+    async def scenario() -> None:
+        async with run_live_server(asgi_app) as base_url:
+            async with httpx.AsyncClient(base_url=base_url, timeout=5.0) as client:
+                cookies = {FakeBrowserAuth.cookie: "sid-alice"}
+                _wid, write_tok = await _mint_via_ui(client, sid="sid-alice", role="write", label="iPhone")
+                _rid, read_tok = await _mint_via_ui(client, sid="sid-alice", role="read", label="Laptop")
+
+                # Before use: Idle and Never
+                home_before = await client.get("/", cookies=cookies)
+                assert "Idle" in home_before.text
+                assert "Never" in home_before.text
+
+                first_ready = asyncio.Event()
+                second_ready = asyncio.Event()
+                first_chunks: list[str] = []
+                second_chunks: list[str] = []
+
+                async def consume(ready: asyncio.Event, sink: list[str]) -> None:
+                    async with client.stream(
+                        "GET", "/api/stream", headers={"Authorization": f"Bearer {read_tok}"}
+                    ) as resp:
+                        assert resp.status_code == 200
+                        ready.set()
+                        async for chunk in resp.aiter_text():
+                            sink.append(chunk)
+
+                t1 = asyncio.create_task(consume(first_ready, first_chunks))
+                await asyncio.wait_for(first_ready.wait(), timeout=2.0)
+
+                # While connected, UI shows 1 active
+                home_active = await client.get("/", cookies=cookies)
+                assert "1 active" in home_active.text
+
+                # Second connect with the same read token must close the first stream
+                t2 = asyncio.create_task(consume(second_ready, second_chunks))
+                await asyncio.wait_for(second_ready.wait(), timeout=2.0)
+                await asyncio.wait_for(t1, timeout=2.0)
+
+                # Subsequent OTP arrives only on the second stream
+                post_resp = await client.post(
+                    "/api/otp",
+                    headers={"Authorization": f"Bearer {write_tok}", "Content-Type": "text/plain"},
+                    content=b"654321",
+                )
+                assert post_resp.status_code == 204
+                await asyncio.sleep(0.15)
+                t2.cancel()
+                await asyncio.gather(t2, return_exceptions=True)
+
+                assert "654321" not in "".join(first_chunks)
+                assert "654321" in "".join(second_chunks)
+
+                # UI shows Last used timestamp (no longer Never for either token)
+                home_after = await client.get("/", cookies=cookies)
+                assert "Never" not in home_after.text
+
+    _run(scenario())
+
+
+def test_read_token_ttl_is_30_days_and_write_token_is_90_days(tmp_path: Path) -> None:
+    clock = FakeClock()
+    store = relay_app.TokenStore(tmp_path / "state", clock=clock)
+    write_rec, _ = store.mint(sub="sub-a", role="write", label="Phone")
+    read_rec, _ = store.mint(sub="sub-a", role="read", label="Laptop")
+
+    assert write_rec.expires_at - write_rec.created_at == pytest.approx(90 * 24 * 60 * 60)
+    assert read_rec.expires_at - read_rec.created_at == pytest.approx(30 * 24 * 60 * 60)

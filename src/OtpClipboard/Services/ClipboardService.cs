@@ -23,10 +23,14 @@ public sealed class ClipboardService : IDisposable
 
     public bool LastCopyDisallowedHistory { get; private set; }
     public bool LastCopyDisallowedRoaming { get; private set; }
+    public event Action<string>? AutoClearElapsed;
 
-    public ClipboardService(SynchronizationContext uiContext)
+    private readonly TimeSpan _autoClearDelay;
+
+    public ClipboardService(SynchronizationContext uiContext, TimeSpan? autoClearDelay = null)
     {
         _uiContext = uiContext ?? throw new ArgumentNullException(nameof(uiContext));
+        _autoClearDelay = autoClearDelay ?? AutoClearDelay;
     }
 
     public async Task<ClipboardResult> TryCopyAsync(
@@ -107,6 +111,21 @@ public sealed class ClipboardService : IDisposable
         _autoClearCts = null;
     }
 
+    public void ClearNowIfMatches(string? expectedCode)
+    {
+        CancelPendingAutoClear();
+        if (_disposed || string.IsNullOrEmpty(expectedCode)) return;
+
+        void ClearCore()
+        {
+            if (_disposed) return;
+            BackgroundWork.Run("Clear clipboard on lock", () => TryClearIfUnchangedAsync(expectedCode, CancellationToken.None, notifyElapsed: false));
+        }
+
+        if (SynchronizationContext.Current == _uiContext) ClearCore();
+        else _uiContext.Post(_ => ClearCore(), null);
+    }
+
     private void ScheduleAutoClear(string expectedCode)
     {
         var cts = new CancellationTokenSource();
@@ -116,21 +135,32 @@ public sealed class ClipboardService : IDisposable
 
     private async Task ClearAfterDelayAsync(string expectedCode, CancellationToken token)
     {
-        await Task.Delay(AutoClearDelay, token).ConfigureAwait(false);
-        _uiContext.Post(_ => BackgroundWork.Run("Clipboard auto-clear", () => TryClearIfUnchangedAsync(expectedCode, token)), null);
+        await Task.Delay(_autoClearDelay, token).ConfigureAwait(false);
+        _uiContext.Post(_ => BackgroundWork.Run("Clipboard auto-clear", () => TryClearIfUnchangedAsync(expectedCode, token, notifyElapsed: true)), null);
     }
 
-    private async Task TryClearIfUnchangedAsync(string expectedCode, CancellationToken token)
+    private async Task TryClearIfUnchangedAsync(string expectedCode, CancellationToken token, bool notifyElapsed)
     {
         if (_disposed || token.IsCancellationRequested) return;
-        DataPackageView content = Clipboard.GetContent();
-        if (!content.Contains(StandardDataFormats.Text)) return;
-
-        string current = await content.GetTextAsync();
-        if (!token.IsCancellationRequested &&
-            string.Equals(current, expectedCode, StringComparison.Ordinal))
+        try
         {
-            Clipboard.Clear();
+            DataPackageView content = Clipboard.GetContent();
+            if (content.Contains(StandardDataFormats.Text))
+            {
+                string current = await content.GetTextAsync();
+                if (!token.IsCancellationRequested &&
+                    string.Equals(current, expectedCode, StringComparison.Ordinal))
+                {
+                    Clipboard.Clear();
+                }
+            }
+        }
+        finally
+        {
+            if (notifyElapsed && !_disposed && !token.IsCancellationRequested)
+            {
+                AutoClearElapsed?.Invoke(expectedCode);
+            }
         }
     }
 
