@@ -1,0 +1,38 @@
+services:
+  otp-relay:
+    build: .
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      OTP_RELAY_OIDC_ISSUER: "https://idp.example.com"
+      OTP_RELAY_OIDC_CLIENT_ID: "otp-relay"
+      OTP_RELAY_PUBLIC_URL: "https://relay.example.com"
+      # Optional: restrict UI access to members of an OIDC group
+      # OTP_RELAY_REQUIRED_GROUP: "otp-users"
+      # Optional: mount under a subpath (also include the subpath in OTP_RELAY_PUBLIC_URL)
+      # OTP_RELAY_BASE_PATH: "/otp"
+      OTP_RELAY_STATE_DIR: "/data"
+      OTP_RELAY_HOST: "0.0.0.0"
+      OTP_RELAY_PORT: "8080"
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - otp_relay_data:/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import os, urllib.request; base = os.environ.get('OTP_RELAY_BASE_PATH', '').rstrip('/'); assert urllib.request.urlopen(f'http://127.0.0.1:8080{base}/health', timeout=2).read() == b'ok'"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  otp_relay_data:
