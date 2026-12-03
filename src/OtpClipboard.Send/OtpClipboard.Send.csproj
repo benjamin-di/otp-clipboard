@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <RootNamespace>OtpClipboard.Send</RootNamespace>
+    <AssemblyName>otp-clipboard-send</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\OtpClipboard.Core\OtpClipboard.Core.csproj" />
+  </ItemGroup>
+</Project>

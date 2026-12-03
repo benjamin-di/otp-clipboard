@@ -20,16 +20,21 @@ public sealed class NotificationMonitorService : IDisposable
     internal static readonly TimeSpan UiaPollFastInterval = TimeSpan.FromMilliseconds(1000);
     internal static readonly TimeSpan UiaPollBackoffInterval = PhoneLinkNotificationReader.ReattachInterval;
     internal static readonly TimeSpan UiaPollErrorBackoffThreshold = TimeSpan.FromSeconds(5);
+    public static readonly TimeSpan BridgeDedupeWindow = TimeSpan.FromSeconds(60);
 
     private readonly UserNotificationListener _listener = UserNotificationListener.Current;
     private readonly ClipboardService _clipboard;
     private readonly SynchronizationContext _uiContext;
+    private readonly string _localBridgePipeName;
+    private readonly object _bridgeGate = new();
     private readonly CancellationTokenSource _shutdown = new();
     private readonly HashSet<uint> _seen = [];
     private readonly Queue<uint> _seenOrder = new();
     private readonly object _fallbackGate = new();
     private readonly SemaphoreSlim _phoneLinkReader = new(1, 1);
     private readonly PhoneLinkNotificationReader _phoneLinkUia = new();
+    private RecentCodeDeduplicator _recentCodes = new();
+    private LocalBridgePipeServer? _localBridgeServer;
     private FileSystemWatcher? _wpnWatcher;
     private Timer? _fallbackTimer;
     private Timer? _uiaDebounceTimer;
@@ -48,7 +53,7 @@ public sealed class NotificationMonitorService : IDisposable
     {
         internal readonly DateTimeOffset StartedAt = DateTimeOffset.Now;
         internal readonly PhoneLinkCardHistory Cards;
-        internal readonly RecentCodeDeduplicator RecentCodes = new();
+        internal readonly RecentCodeDeduplicator RecentCodes;
         internal readonly Queue<(UserNotification Notification, long EventAt)> Pending = new();
         internal readonly CancellationTokenSource Stop = new();
         internal readonly CancellationToken Token;
@@ -59,17 +64,35 @@ public sealed class NotificationMonitorService : IDisposable
         internal string RescanTrigger = "UIA-WPN";
         internal int RescanMaxCards = PhoneLinkNotificationReader.DefaultMaxCards;
 
-        internal MonitoringSession()
+        internal MonitoringSession(RecentCodeDeduplicator recentCodes)
         {
             Cards = new(StartedAt);
+            RecentCodes = recentCodes;
             Token = Stop.Token;
         }
     }
 
-    public NotificationMonitorService(SynchronizationContext uiContext, ClipboardService clipboard)
+    public NotificationMonitorService(
+        SynchronizationContext uiContext,
+        ClipboardService clipboard,
+        string? localBridgePipeName = null)
     {
         _uiContext = uiContext ?? throw new ArgumentNullException(nameof(uiContext));
         _clipboard = clipboard ?? throw new ArgumentNullException(nameof(clipboard));
+        _localBridgePipeName = string.IsNullOrWhiteSpace(localBridgePipeName)
+            ? LocalBridgeProtocol.DefaultPipeName
+            : localBridgePipeName.Trim();
+    }
+
+    internal bool IsLocalBridgeRunning
+    {
+        get
+        {
+            lock (_bridgeGate)
+            {
+                return _localBridgeServer?.IsRunning == true;
+            }
+        }
     }
 
     public event Action? StateChanged;
@@ -158,6 +181,7 @@ public sealed class NotificationMonitorService : IDisposable
             }
         }
 
+        SyncLocalBridgeServer();
         RefreshAccess();
     }
 
@@ -249,6 +273,99 @@ public sealed class NotificationMonitorService : IDisposable
         RaiseStateChanged();
     }
 
+    public async Task SetAllowLocalBridgePipeAsync(bool value)
+    {
+        Preferences.AllowLocalBridgePipe = value;
+        SyncLocalBridgeServer();
+        await SavePreferencesQuietlyAsync();
+        RaiseStateChanged();
+    }
+
+    public async Task<string> IngestFromLocalBridgeAsync(
+        LocalBridgeRequest request,
+        CancellationToken cancellation = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        long eventAt = Stopwatch.GetTimestamp();
+
+        if (_disposed) return LocalBridgeProtocol.ResponseRejected;
+        if (IsPaused) return LocalBridgeProtocol.ResponsePaused;
+
+        string code;
+        if (!string.IsNullOrWhiteSpace(request.Text))
+        {
+            string? extracted = OtpParser.Extract(request.Text);
+            if (extracted is null)
+                return LocalBridgeProtocol.ResponseNoOtp;
+            code = extracted;
+        }
+        else if (LocalBridgeProtocol.IsValidCode(request.Code))
+        {
+            code = request.Code!;
+        }
+        else
+        {
+            return LocalBridgeProtocol.ResponseRejected;
+        }
+
+        RecentCodeDeduplicator dedupe = _recentCodes;
+        TimeSpan now = Stopwatch.GetElapsedTime(0);
+        if (!dedupe.TryClaim(code, now, out long claimId, BridgeDedupeWindow))
+            return LocalBridgeProtocol.ResponseDuplicate;
+
+        string sourceLabel = $"{LocalBridgeProtocol.NormalizeSource(request.Source)} (Bridge)";
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token, cancellation);
+        bool copied = await CopyCodeAsync(
+            new NotificationCode(code, DateTimeOffset.Now, sourceLabel),
+            showPopup: true,
+            linked.Token,
+            eventAt,
+            trigger: "Bridge").ConfigureAwait(false);
+
+        if (!copied)
+        {
+            dedupe.Release(code, claimId);
+            return LocalBridgeProtocol.ResponseRejected;
+        }
+
+        return LocalBridgeProtocol.ResponseOk;
+    }
+
+    private void SyncLocalBridgeServer()
+    {
+        lock (_bridgeGate)
+        {
+            if (_disposed || !Preferences.AllowLocalBridgePipe)
+            {
+                StopLocalBridgeServerLocked();
+                return;
+            }
+
+            if (_localBridgeServer is not null)
+                return;
+
+            var server = new LocalBridgePipeServer(IngestFromLocalBridgeAsync, _localBridgePipeName);
+            try
+            {
+                server.Start();
+                _localBridgeServer = server;
+            }
+            catch (Exception ex)
+            {
+                server.Dispose();
+                BackgroundWork.Report("Start local bridge pipe server", ex);
+            }
+        }
+    }
+
+    private void StopLocalBridgeServerLocked()
+    {
+        if (_localBridgeServer is null) return;
+        try { _localBridgeServer.Dispose(); }
+        catch (Exception ex) { BackgroundWork.Report("Stop local bridge pipe server", ex); }
+        _localBridgeServer = null;
+    }
+
     public async Task ScanCurrentNotificationsAsync()
     {
         if (_disposed || _manualScanRunning) return;
@@ -304,7 +421,7 @@ public sealed class NotificationMonitorService : IDisposable
     private void StartMonitoring()
     {
         if (_session is not null || _disposed) return;
-        var session = new MonitoringSession();
+        var session = new MonitoringSession(_recentCodes);
         _session = session;
         try { _listener.NotificationChanged += OnNotificationChanged; }
         catch (Exception ex) { BackgroundWork.Report("Subscribe to notifications", ex); }
@@ -845,6 +962,10 @@ public sealed class NotificationMonitorService : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        lock (_bridgeGate)
+        {
+            StopLocalBridgeServerLocked();
+        }
         StopMonitoring();
         _phoneLinkUia.Dispose();
         try { _shutdown.Cancel(); } catch { }

@@ -22,4 +22,4 @@ jobs:
         run: dotnet test -c Release -p:TreatWarningsAsErrors=true
 
       - name: Build
-        run: dotnet build src/OtpClipboard/OtpClipboard.csproj -c Release -p:TreatWarningsAsErrors=true
+        run: dotnet build OtpClipboard.sln -c Release -p:TreatWarningsAsErrors=true

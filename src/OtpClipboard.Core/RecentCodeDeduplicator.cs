@@ -11,7 +11,8 @@ public sealed class RecentCodeDeduplicator
 
     private readonly object _gate = new();
     private readonly TimeSpan _window;
-    private readonly Dictionary<string, (TimeSpan ClaimedAt, long ClaimId)> _recent = new(StringComparer.Ordinal);
+    private TimeSpan _maxWindow;
+    private readonly Dictionary<string, (TimeSpan ClaimedAt, TimeSpan ExpiresAt, long ClaimId)> _recent = new(StringComparer.Ordinal);
     private long _nextClaimId;
 
     public RecentCodeDeduplicator(TimeSpan? window = null)
@@ -20,22 +21,32 @@ public sealed class RecentCodeDeduplicator
         if (resolved <= TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(window), "Deduplication window must be positive.");
         _window = resolved;
+        _maxWindow = resolved;
     }
 
-    public bool TryClaim(string? code, TimeSpan now, out long claimId)
+    public bool TryClaim(string? code, TimeSpan now, out long claimId, TimeSpan? window = null)
     {
         claimId = 0;
+        var resolvedWindow = window ?? _window;
+        if (resolvedWindow <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(window), "Deduplication window must be positive.");
         if (string.IsNullOrWhiteSpace(code)) return false;
         string normalized = code.Trim();
 
         lock (_gate)
         {
+            if (resolvedWindow > _maxWindow)
+                _maxWindow = resolvedWindow;
+
             PruneLocked(now);
-            if (_recent.ContainsKey(normalized))
+            if (_recent.TryGetValue(normalized, out var existing) &&
+                (now < existing.ExpiresAt || now - existing.ClaimedAt < resolvedWindow))
+            {
                 return false;
+            }
 
             claimId = ++_nextClaimId;
-            _recent[normalized] = (now, claimId);
+            _recent[normalized] = (now, now + resolvedWindow, claimId);
             return true;
         }
     }
@@ -58,7 +69,7 @@ public sealed class RecentCodeDeduplicator
         List<string>? expired = null;
         foreach (var pair in _recent)
         {
-            if (now - pair.Value.ClaimedAt >= _window)
+            if (now >= pair.Value.ExpiresAt && now - pair.Value.ClaimedAt >= _maxWindow)
                 (expired ??= []).Add(pair.Key);
         }
 

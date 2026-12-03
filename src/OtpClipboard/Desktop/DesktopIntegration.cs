@@ -10,6 +10,7 @@ internal sealed record TrayMenuState(
     string? RecopyMaskedCode,
     bool NeedsNotificationAccess,
     bool PhoneLinkOnly,
+    bool AllowLocalBridgePipe,
     bool ShowPopup,
     bool AutoClearClipboard,
     bool? StartWithWindows,
@@ -22,6 +23,7 @@ internal sealed record TrayMenuActions(
     Action GrantNotificationAccess,
     Action ScanNow,
     Action TogglePhoneLinkOnly,
+    Action ToggleAllowLocalBridgePipe,
     Action ToggleShowPopup,
     Action ToggleAutoClearClipboard,
     Action ToggleStartWithWindows,
@@ -46,6 +48,7 @@ internal sealed class DesktopIntegration : IDisposable
     private const uint CmdStartup = 107;
     private const uint CmdPauseResume = 108;
     private const uint CmdExit = 109;
+    private const uint CmdAllowLocalBridgePipe = 111;
 
     private readonly TrayMenuActions _actions;
     private readonly uint _uiThread;
@@ -452,6 +455,8 @@ internal sealed class DesktopIntegration : IDisposable
 
             AppendMenu(menu, MF_STRING | (state.PhoneLinkOnly ? MF_CHECKED : 0),
                 new UIntPtr(CmdPhoneLinkOnly), "Phone Bridges Only");
+            AppendMenu(menu, MF_STRING | (state.AllowLocalBridgePipe ? MF_CHECKED : 0),
+                new UIntPtr(CmdAllowLocalBridgePipe), "Allow Local Bridge Pipe");
             AppendMenu(menu, MF_STRING | (state.ShowPopup ? MF_CHECKED : 0),
                 new UIntPtr(CmdShowPopup), "Floating Paste Card");
             AppendMenu(menu, MF_STRING | (state.AutoClearClipboard ? MF_CHECKED : 0),
@@ -498,6 +503,7 @@ internal sealed class DesktopIntegration : IDisposable
             case CmdGrantAccess: _actions.GrantNotificationAccess(); break;
             case CmdScanNow: _actions.ScanNow(); break;
             case CmdPhoneLinkOnly: _actions.TogglePhoneLinkOnly(); break;
+            case CmdAllowLocalBridgePipe: _actions.ToggleAllowLocalBridgePipe(); break;
             case CmdShowPopup: _actions.ToggleShowPopup(); break;
             case CmdAutoClear: _actions.ToggleAutoClearClipboard(); break;
             case CmdStartup: _actions.ToggleStartWithWindows(); break;

@@ -28,11 +28,12 @@ public class NotificationMonitorAndPopupTests
                 using var clipboard = new ClipboardService(dispatcher);
                 using var monitor = new NotificationMonitorService(dispatcher, clipboard);
                 var actions = new TrayMenuActions(
-                    GetState: () => new TrayMenuState("Test", null, false, true, true, true, false, false, false),
+                    GetState: () => new TrayMenuState("Test", null, false, true, false, true, true, false, false, false),
                     RecopyLast: () => { },
                     GrantNotificationAccess: () => { },
                     ScanNow: () => { },
                     TogglePhoneLinkOnly: () => { },
+                    ToggleAllowLocalBridgePipe: () => { },
                     ToggleShowPopup: () => { },
                     ToggleAutoClearClipboard: () => { },
                     ToggleStartWithWindows: () => { },
@@ -97,11 +98,12 @@ public class NotificationMonitorAndPopupTests
             {
                 using var hostWindow = new DesktopHostWindow();
                 var actions = new TrayMenuActions(
-                    GetState: () => new TrayMenuState("Test", null, false, true, true, true, false, false, false),
+                    GetState: () => new TrayMenuState("Test", null, false, true, false, true, true, false, false, false),
                     RecopyLast: () => { },
                     GrantNotificationAccess: () => { },
                     ScanNow: () => { },
                     TogglePhoneLinkOnly: () => { },
+                    ToggleAllowLocalBridgePipe: () => { },
                     ToggleShowPopup: () => { },
                     ToggleAutoClearClipboard: () => { },
                     ToggleStartWithWindows: () => { },

@@ -21,6 +21,9 @@ public sealed class ClipboardService : IDisposable
     private CancellationTokenSource? _autoClearCts;
     private bool _disposed;
 
+    public bool LastCopyDisallowedHistory { get; private set; }
+    public bool LastCopyDisallowedRoaming { get; private set; }
+
     public ClipboardService(SynchronizationContext uiContext)
     {
         _uiContext = uiContext ?? throw new ArgumentNullException(nameof(uiContext));
@@ -43,15 +46,18 @@ public sealed class ClipboardService : IDisposable
             {
                 var package = new DataPackage();
                 package.SetText(code);
-                if (!Clipboard.SetContentWithOptions(package, new ClipboardContentOptions
+                var options = new ClipboardContentOptions
                 {
                     IsAllowedInHistory = false,
                     IsRoamable = false,
-                }))
+                };
+                if (!Clipboard.SetContentWithOptions(package, options))
                 {
                     throw new InvalidOperationException("Windows rejected the clipboard content.");
                 }
 
+                LastCopyDisallowedHistory = !options.IsAllowedInHistory;
+                LastCopyDisallowedRoaming = !options.IsRoamable;
                 writtenAt = Stopwatch.GetTimestamp();
                 lastFailure = null;
                 // Transfer timer ownership only after Windows accepts the replacement.

@@ -62,4 +62,41 @@ public class RecentCodeDeduplicatorTests
         Assert.False(dedupe.TryClaim(null, TimeSpan.Zero, out _));
         Assert.False(dedupe.TryClaim("   ", TimeSpan.Zero, out _));
     }
+
+    [Fact]
+    public void Custom60SecondWindowSuppressesLaggingNotificationAndBridgeDuplicates()
+    {
+        var dedupe = new RecentCodeDeduplicator(TimeSpan.FromSeconds(20));
+        var bridgeWindow = TimeSpan.FromSeconds(60);
+        var t0 = TimeSpan.FromSeconds(100);
+
+        // Bridge claims code with 60s window.
+        Assert.True(dedupe.TryClaim("482910", t0, out _, bridgeWindow));
+
+        // Lagging Phone Link notification at +35s (beyond 20s default, inside 60s bridge window) is suppressed.
+        Assert.False(dedupe.TryClaim("482910", t0 + TimeSpan.FromSeconds(35), out _));
+
+        // Bridge retry at +59s is also suppressed.
+        Assert.False(dedupe.TryClaim("482910", t0 + TimeSpan.FromSeconds(59), out _, bridgeWindow));
+
+        // After 60s expires, code can be claimed again.
+        Assert.True(dedupe.TryClaim("482910", t0 + TimeSpan.FromSeconds(60), out _, bridgeWindow));
+    }
+
+    [Fact]
+    public void Bridge60SecondWindowSuppressesCodeClaimedByNotificationWithin60Seconds()
+    {
+        var dedupe = new RecentCodeDeduplicator(TimeSpan.FromSeconds(20));
+        var bridgeWindow = TimeSpan.FromSeconds(60);
+        var t0 = TimeSpan.FromSeconds(200);
+
+        // Notification claims with default 20s window.
+        Assert.True(dedupe.TryClaim("918273", t0, out _));
+
+        // Bridge arrives at +40s: within its 60s window of t0, so suppressed.
+        Assert.False(dedupe.TryClaim("918273", t0 + TimeSpan.FromSeconds(40), out _, bridgeWindow));
+
+        // Notification at +25s (after 20s default window) is still allowed when only 20s was claimed.
+        Assert.True(dedupe.TryClaim("918273", t0 + TimeSpan.FromSeconds(25), out _));
+    }
 }

@@ -24,7 +24,10 @@ Built with pure **.NET 8** (`net8.0-windows10.0.26100.0`) + WinRT + native Win32
   - A non-activating floating paste card sits 16 logical pixels above the active monitor's work-area corner, showing the source and grouped digits for 20 seconds. Hovering pauses the countdown; switching windows or focusing an input keeps the card visible.
   - Click the card to type the original digits into the currently focused window (modifier keys suppress typing). Use `×` or right-click to dismiss. **Test Popup Preview** shows a synthetic example without changing the clipboard.
   - The tray status reports in-memory latency (milliseconds from notification event or manual scan to Windows accepting the clipboard write).
-  - Tray menu: status header, `Recopy <masked>`, `Grant Notification Access...`, `Scan Current Notifications`, `Phone Bridges Only`, `Floating Paste Card`, `Auto-Clear Clipboard (60s)`, `Start with Windows`, `Pause / Resume`, `Exit`.
+  - Tray menu: status header, `Recopy <masked>`, `Grant Notification Access...`, `Scan Current Notifications`, `Phone Bridges Only`, `Allow Local Bridge Pipe`, `Floating Paste Card`, `Auto-Clear Clipboard (60s)`, `Start with Windows`, `Pause / Resume`, `Exit`.
+- **Optional Local Bridge Pipe & CLI (`otp-clipboard-send.exe`)**:
+  - Off by default (**Allow Local Bridge Pipe**). When enabled, listens on `\\.\pipe\OtpClipboard.Ingest.v1` with an explicit `PipeSecurity` ACL (current user `ReadWrite` Allow + `NetworkSid` Deny), 1 s read timeout, 16 KiB cap, and 60 s bridge deduplication window.
+  - See [docs/bridges.md](docs/bridges.md) for iPhone (iOS Shortcuts + `ntfy` / webhook) and Android (`SmsForwarder` / `MacroDroid`) recipes.
 
 ## Supported Phone Bridges
 

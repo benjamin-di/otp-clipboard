@@ -26,7 +26,7 @@ public class PreferenceStorageTests
     }
 
     [Fact]
-    public async Task OnlyThreeBooleanPreferencesReachDiskAndRoundTrip()
+    public async Task OnlyFourBooleanPreferencesReachDiskAndRoundTrip()
     {
         var dir = Directory.CreateTempSubdirectory();
         try
@@ -37,23 +37,34 @@ public class PreferenceStorageTests
                 PhoneLinkOnly = true,
                 ShowPopup = false,
                 AutoClearClipboard = false,
+                AllowLocalBridgePipe = true,
             };
             await preferences.SaveAsync(path);
             Assert.Equal(path, Assert.Single(Directory.GetFiles(dir.FullName)));
 
             string[] lines = (await File.ReadAllTextAsync(path))
                 .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-            Assert.Equal(3, lines.Length);
+            Assert.Equal(4, lines.Length);
             Assert.Contains("PhoneLinkOnly=true", lines);
             Assert.Contains("ShowPopup=false", lines);
             Assert.Contains("AutoClearClipboard=false", lines);
+            Assert.Contains("AllowLocalBridgePipe=true", lines);
 
             var reloaded = await AppPreferences.LoadAsync(path);
             Assert.True(reloaded.PhoneLinkOnly);
             Assert.False(reloaded.ShowPopup);
             Assert.False(reloaded.AutoClearClipboard);
+            Assert.True(reloaded.AllowLocalBridgePipe);
         }
         finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public void AllowLocalBridgePipeDefaultsToFalseAndFormatsAsFalse()
+    {
+        var defaults = new AppPreferences();
+        Assert.False(defaults.AllowLocalBridgePipe);
+        Assert.Contains("AllowLocalBridgePipe=false", AppPreferences.FormatKeyValue(defaults));
     }
 
     [Fact]
