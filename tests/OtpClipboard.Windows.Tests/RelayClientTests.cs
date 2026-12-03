@@ -355,16 +355,28 @@ public class RelayClientTests
     }
 
     [Fact]
-    public void ActiveInteractiveSessionIsNotReportedAsLocked()
+    public void WtsInfoExParserReadsSessionFlagsAtOffset16NotSessionStateAtOffset12()
     {
-        // Both WTSINFOEXW readers must agree and read SessionFlags (offset 16), not SessionState (offset 12).
+        // Active unlocked console session: Level=1, Reserved=0, SessionId=3, SessionState=0 (WTSActive), SessionFlags=1 (Unlocked)
+        byte[] unlocked = new byte[20];
+        BitConverter.TryWriteBytes(unlocked.AsSpan(0, 4), 1);
+        BitConverter.TryWriteBytes(unlocked.AsSpan(8, 4), 3);
+        BitConverter.TryWriteBytes(unlocked.AsSpan(12, 4), 0);
+        BitConverter.TryWriteBytes(unlocked.AsSpan(16, 4), 1);
+        Assert.False(SessionLockMonitor.ParseSessionLocked(unlocked));
+
+        // Locked session: Level=1, SessionState=0, SessionFlags=0 (WTS_SESSIONSTATE_LOCK)
+        byte[] locked = new byte[20];
+        BitConverter.TryWriteBytes(locked.AsSpan(0, 4), 1);
+        BitConverter.TryWriteBytes(locked.AsSpan(8, 4), 3);
+        BitConverter.TryWriteBytes(locked.AsSpan(12, 4), 0);
+        BitConverter.TryWriteBytes(locked.AsSpan(16, 4), 0);
+        Assert.True(SessionLockMonitor.ParseSessionLocked(locked));
+
+        // Both WTSINFOEXW readers must agree on the live session state.
         Assert.Equal(
             Desktop.NativeMethods.IsCurrentSessionLocked(),
             SessionLockMonitor.IsCurrentSessionLocked());
-        if (Environment.UserInteractive)
-        {
-            Assert.False(SessionLockMonitor.IsCurrentSessionLocked());
-        }
     }
 
     private sealed class LoopbackSseServer : IAsyncDisposable

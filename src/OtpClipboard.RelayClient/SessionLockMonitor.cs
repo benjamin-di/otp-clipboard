@@ -199,6 +199,18 @@ internal sealed class SessionLockMonitor : IDisposable
     private const int WtsSessionInfoEx = 25;
     private const int WtsSessionStateLock = 0;
 
+    internal static bool ParseSessionLocked(ReadOnlySpan<byte> wtsInfoExBuffer)
+    {
+        // WTSINFOEXW layout: Level (0), Reserved (4), SessionId (8), SessionState (12), SessionFlags (16).
+        if (wtsInfoExBuffer.Length < 20)
+            return false;
+        int level = BitConverter.ToInt32(wtsInfoExBuffer.Slice(0, 4));
+        if (level != 1)
+            return false;
+        int sessionFlags = BitConverter.ToInt32(wtsInfoExBuffer.Slice(16, 4));
+        return sessionFlags == WtsSessionStateLock;
+    }
+
     internal static bool IsCurrentSessionLocked()
     {
         if (!OperatingSystem.IsWindows())
@@ -206,17 +218,14 @@ internal sealed class SessionLockMonitor : IDisposable
         IntPtr buffer = IntPtr.Zero;
         try
         {
-            // WTSINFOEXW layout: Level (0), Reserved (4), SessionId (8), SessionState (12), SessionFlags (16).
             if (!WTSQuerySessionInformation(IntPtr.Zero, WtsCurrentSession, WtsSessionInfoEx, out buffer, out uint bytes) ||
                 buffer == IntPtr.Zero || bytes < 20)
             {
                 return false;
             }
-            int level = Marshal.ReadInt32(buffer, 0);
-            if (level != 1)
-                return false;
-            int sessionFlags = Marshal.ReadInt32(buffer, 16);
-            return sessionFlags == WtsSessionStateLock;
+            byte[] header = new byte[20];
+            Marshal.Copy(buffer, header, 0, 20);
+            return ParseSessionLocked(header);
         }
         catch
         {
