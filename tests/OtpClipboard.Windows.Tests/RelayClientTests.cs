@@ -354,6 +354,19 @@ public class RelayClientTests
         Assert.Equal(expected, RelayCredentialStore.TryNormalizeBaseUrl(url, out _));
     }
 
+    [Fact]
+    public void ActiveInteractiveSessionIsNotReportedAsLocked()
+    {
+        // Both WTSINFOEXW readers must agree and read SessionFlags (offset 16), not SessionState (offset 12).
+        Assert.Equal(
+            Desktop.NativeMethods.IsCurrentSessionLocked(),
+            SessionLockMonitor.IsCurrentSessionLocked());
+        if (Environment.UserInteractive)
+        {
+            Assert.False(SessionLockMonitor.IsCurrentSessionLocked());
+        }
+    }
+
     private sealed class LoopbackSseServer : IAsyncDisposable
     {
         private readonly TcpListener _listener;

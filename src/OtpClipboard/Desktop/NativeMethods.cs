@@ -241,12 +241,13 @@ internal static class NativeMethods
         IntPtr buffer = IntPtr.Zero;
         try
         {
+            // WTSINFOEXW layout: Level (0), Reserved (4), SessionId (8), SessionState (12), SessionFlags (16).
             if (!WTSQuerySessionInformation(IntPtr.Zero, -1, 25, out buffer, out uint bytes) ||
-                buffer == IntPtr.Zero || bytes < 16)
+                buffer == IntPtr.Zero || bytes < 20)
             {
                 return false;
             }
-            return Marshal.ReadInt32(buffer, 0) == 1 && Marshal.ReadInt32(buffer, 12) == 0;
+            return Marshal.ReadInt32(buffer, 0) == 1 && Marshal.ReadInt32(buffer, 16) == 0;
         }
         catch
         {

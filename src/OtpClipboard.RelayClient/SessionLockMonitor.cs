@@ -206,15 +206,16 @@ internal sealed class SessionLockMonitor : IDisposable
         IntPtr buffer = IntPtr.Zero;
         try
         {
+            // WTSINFOEXW layout: Level (0), Reserved (4), SessionId (8), SessionState (12), SessionFlags (16).
             if (!WTSQuerySessionInformation(IntPtr.Zero, WtsCurrentSession, WtsSessionInfoEx, out buffer, out uint bytes) ||
-                buffer == IntPtr.Zero || bytes < 16)
+                buffer == IntPtr.Zero || bytes < 20)
             {
                 return false;
             }
             int level = Marshal.ReadInt32(buffer, 0);
             if (level != 1)
                 return false;
-            int sessionFlags = Marshal.ReadInt32(buffer, 12);
+            int sessionFlags = Marshal.ReadInt32(buffer, 16);
             return sessionFlags == WtsSessionStateLock;
         }
         catch
