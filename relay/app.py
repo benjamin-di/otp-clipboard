@@ -747,7 +747,7 @@ def create_app(
             raise ValueError(
                 f"OTP_RELAY_PUBLIC_URL path {public_path!r} must match OTP_RELAY_BASE_PATH {base_path!r}"
             )
-        home_path = f"{base_path}/"
+        home_path = "/"
         auth = BrowserAuth(
             OIDCConfig(
                 issuer=cfg.oidc_issuer,
