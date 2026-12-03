@@ -4,6 +4,7 @@ using Xunit;
 
 namespace OtpClipboard.Windows.Tests;
 
+[Collection("WindowsClipboard")]
 public class NotificationMonitorAndPopupTests
 {
     [Fact]
@@ -235,6 +236,11 @@ public class NotificationMonitorAndPopupTests
                 while (!work.IsCompleted && DateTime.UtcNow < deadline)
                 {
                     dispatcher.Drain();
+                    while (NativeMethods.PeekMessage(out var msg, IntPtr.Zero, 0, 0, NativeMethods.PM_REMOVE))
+                    {
+                        NativeMethods.TranslateMessage(ref msg);
+                        NativeMethods.DispatchMessage(ref msg);
+                    }
                     Thread.Sleep(10);
                 }
                 dispatcher.Drain();
@@ -281,6 +287,11 @@ public class NotificationMonitorAndPopupTests
                 while ((!work.IsCompleted || monitor.LastCopiedCode is not null) && DateTime.UtcNow < deadline)
                 {
                     dispatcher.Drain();
+                    while (NativeMethods.PeekMessage(out var msg, IntPtr.Zero, 0, 0, NativeMethods.PM_REMOVE))
+                    {
+                        NativeMethods.TranslateMessage(ref msg);
+                        NativeMethods.DispatchMessage(ref msg);
+                    }
                     Thread.Sleep(15);
                 }
 

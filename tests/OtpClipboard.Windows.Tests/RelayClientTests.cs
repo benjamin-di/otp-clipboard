@@ -8,6 +8,7 @@ using Xunit;
 
 namespace OtpClipboard.Windows.Tests;
 
+[Collection("WindowsClipboard")]
 public class RelayClientTests
 {
     [Fact]

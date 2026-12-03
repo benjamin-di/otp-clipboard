@@ -11,23 +11,22 @@ namespace OtpClipboard.Desktop;
 internal sealed class DesktopHostWindow : IDisposable
 {
     private const string ClassName = "OtpClipboard.DesktopHost";
-    private readonly WindowProc _windowProc;
+    // Shared window class outlives individual instances; keep the WndProc delegate rooted statically
+    // so subsequent instances reusing ERROR_CLASS_ALREADY_EXISTS never invoke a GC'd thunk.
+    private static readonly WindowProc StaticWindowProc = WndProc;
     private readonly uint _uiThread;
-    private GCHandle _root;
     private IntPtr _handle;
     private bool _disposed;
 
     public DesktopHostWindow()
     {
         _uiThread = GetCurrentThreadId();
-        _windowProc = WndProc;
-        _root = GCHandle.Alloc(this);
         try
         {
             var windowClass = new WNDCLASSEX
             {
                 Size = (uint)Marshal.SizeOf<WNDCLASSEX>(),
-                WndProc = Marshal.GetFunctionPointerForDelegate(_windowProc),
+                WndProc = Marshal.GetFunctionPointerForDelegate(StaticWindowProc),
                 Instance = GetModuleHandle(null),
                 ClassName = ClassName,
             };
@@ -77,7 +76,7 @@ internal sealed class DesktopHostWindow : IDisposable
         return true;
     }
 
-    private IntPtr WndProc(IntPtr hwnd, uint message, UIntPtr wParam, IntPtr lParam)
+    private static IntPtr WndProc(IntPtr hwnd, uint message, UIntPtr wParam, IntPtr lParam)
     {
         if (message == WM_CLOSE)
         {
@@ -96,6 +95,5 @@ internal sealed class DesktopHostWindow : IDisposable
             DestroyWindow(_handle);
             _handle = IntPtr.Zero;
         }
-        if (_root.IsAllocated) _root.Free();
     }
 }

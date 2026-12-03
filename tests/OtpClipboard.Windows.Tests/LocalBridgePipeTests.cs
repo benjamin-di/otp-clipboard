@@ -9,6 +9,7 @@ using Xunit;
 
 namespace OtpClipboard.Windows.Tests;
 
+[Collection("WindowsClipboard")]
 public class LocalBridgePipeTests
 {
     private static string ResolveSendCliExePath()
