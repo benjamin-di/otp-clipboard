@@ -212,7 +212,7 @@ public class NotificationMonitorAndPopupTests
 
                 Task work = Task.Run(async () =>
                 {
-                    string first = await monitor.IngestFromLocalBridgeAsync(new Core.LocalBridgeRequest("482910", null, "iPhone"));
+                    string first = await monitor.IngestFromLocalBridgeAsync(new Core.LocalBridgeRequest(Source: "iPhone", Text: null, Code: "482910"));
                     Assert.Equal(Core.LocalBridgeProtocol.ResponseOk, first);
                     Assert.Equal("482910", monitor.LastCopiedCode);
 
@@ -220,14 +220,14 @@ public class NotificationMonitorAndPopupTests
                     Assert.True(monitor.IsSessionLocked);
                     Assert.Null(monitor.LastCopiedCode);
 
-                    string whileLocked = await monitor.IngestFromLocalBridgeAsync(new Core.LocalBridgeRequest("739204", null, "iPhone"));
+                    string whileLocked = await monitor.IngestFromLocalBridgeAsync(new Core.LocalBridgeRequest(Source: "iPhone", Text: null, Code: "739204"));
                     Assert.Equal(Core.LocalBridgeProtocol.ResponsePaused, whileLocked);
                     Assert.Null(monitor.LastCopiedCode);
 
                     monitor.SetSessionLocked(false);
                     Assert.False(monitor.IsSessionLocked);
 
-                    string afterUnlock = await monitor.IngestFromLocalBridgeAsync(new Core.LocalBridgeRequest("739204", null, "iPhone"));
+                    string afterUnlock = await monitor.IngestFromLocalBridgeAsync(new Core.LocalBridgeRequest(Source: "iPhone", Text: null, Code: "739204"));
                     Assert.Equal(Core.LocalBridgeProtocol.ResponseOk, afterUnlock);
                     Assert.Equal("739204", monitor.LastCopiedCode);
                 });
@@ -278,7 +278,7 @@ public class NotificationMonitorAndPopupTests
 
                 Task work = Task.Run(async () =>
                 {
-                    string res = await monitor.IngestFromLocalBridgeAsync(new Core.LocalBridgeRequest("519304", null, "iPhone"));
+                    string res = await monitor.IngestFromLocalBridgeAsync(new Core.LocalBridgeRequest(Source: "iPhone", Text: null, Code: "519304"));
                     Assert.Equal(Core.LocalBridgeProtocol.ResponseOk, res);
                     Assert.Equal("519304", monitor.LastCopiedCode);
                 });
