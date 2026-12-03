@@ -157,8 +157,109 @@ public class PhoneLinkNotificationReaderTests
         if (failure is not null) throw failure;
     }
 
+    [Fact]
+    public void ListConditionsAreCachedPerUiaInstanceAndStoppedAfterDispose()
+    {
+        var fakeUia = new FakeUiaAutomation();
+        using (var reader = new PhoneLinkNotificationReader(() => fakeUia))
+        {
+            var first = reader.GetOrCreateListConditions();
+            var second = reader.GetOrCreateListConditions();
+
+            Assert.NotNull(first);
+            Assert.Same(first, second);
+            Assert.Same(first.ListCondition, second!.ListCondition);
+            Assert.Same(first.ScrollHostCondition, second.ScrollHostCondition);
+            Assert.Same(first.ListOrHostCondition, second.ListOrHostCondition);
+            Assert.Equal(2, fakeUia.CreatePropertyConditionCalls);
+            Assert.Equal(1, fakeUia.CreateOrConditionCalls);
+            Assert.Equal(
+                [PhoneLinkNotificationReader.NotificationsListAutomationId, PhoneLinkNotificationReader.NotificationsListScrollHostAutomationId],
+                fakeUia.PropertyValues);
+
+            reader.Dispose();
+            Assert.Null(reader.GetOrCreateListConditions());
+            Assert.Equal(2, fakeUia.CreatePropertyConditionCalls);
+            Assert.Equal(1, fakeUia.CreateOrConditionCalls);
+        }
+    }
+
+    [Fact]
+    public void LiveComListConditionsAreReusedAcrossCallsAndDisposedCleanly()
+    {
+        using var reader = new PhoneLinkNotificationReader();
+        var first = reader.GetOrCreateListConditions();
+        var second = reader.GetOrCreateListConditions();
+
+        Assert.NotNull(first);
+        Assert.Same(first, second);
+        Assert.Same(first.ListCondition, second!.ListCondition);
+        Assert.Same(first.ScrollHostCondition, second.ScrollHostCondition);
+        Assert.Same(first.ListOrHostCondition, second.ListOrHostCondition);
+
+        reader.Dispose();
+        Assert.Null(reader.GetOrCreateListConditions());
+    }
+
     private sealed class NoOpStructureChangedHandler : IUIAutomationStructureChangedEventHandler
     {
         public void HandleStructureChangedEvent(IntPtr sender, UiaStructureChangeType changeType, IntPtr runtimeId) { }
+    }
+
+    private sealed class FakeCondition : IUIAutomationCondition { }
+
+    private sealed class FakeUiaAutomation : IUIAutomation
+    {
+        public int CreatePropertyConditionCalls { get; private set; }
+        public int CreateOrConditionCalls { get; private set; }
+        public List<object> PropertyValues { get; } = [];
+
+        public IUIAutomationCondition CreatePropertyCondition(int propertyId, object value)
+        {
+            CreatePropertyConditionCalls++;
+            PropertyValues.Add(value);
+            return new FakeCondition();
+        }
+
+        public IUIAutomationCondition CreateOrCondition(IUIAutomationCondition condition1, IUIAutomationCondition condition2)
+        {
+            CreateOrConditionCalls++;
+            return new FakeCondition();
+        }
+
+        public void Slot03_CompareElements() => throw new NotSupportedException();
+        public void Slot04_CompareRuntimeIds() => throw new NotSupportedException();
+        public void Slot05_GetRootElement() => throw new NotSupportedException();
+        public IUIAutomationElement? ElementFromHandle(IntPtr hwnd) => null;
+        public void Slot07_ElementFromPoint() => throw new NotSupportedException();
+        public void Slot08_GetFocusedElement() => throw new NotSupportedException();
+        public void Slot09_GetRootElementBuildCache() => throw new NotSupportedException();
+        public void Slot10_ElementFromHandleBuildCache() => throw new NotSupportedException();
+        public void Slot11_ElementFromPointBuildCache() => throw new NotSupportedException();
+        public void Slot12_GetFocusedElementBuildCache() => throw new NotSupportedException();
+        public void Slot13_CreateTreeWalker() => throw new NotSupportedException();
+        public IUIAutomationTreeWalker ControlViewWalker => throw new NotSupportedException();
+        public void Slot15_ContentViewWalker() => throw new NotSupportedException();
+        public void Slot16_RawViewWalker() => throw new NotSupportedException();
+        public void Slot17_RawViewCondition() => throw new NotSupportedException();
+        public void Slot18_ControlViewCondition() => throw new NotSupportedException();
+        public void Slot19_ContentViewCondition() => throw new NotSupportedException();
+        public IUIAutomationCacheRequest CreateCacheRequest() => throw new NotSupportedException();
+        public void Slot21_CreateTrueCondition() => throw new NotSupportedException();
+        public void Slot22_CreateFalseCondition() => throw new NotSupportedException();
+        public void Slot24_CreatePropertyConditionEx() => throw new NotSupportedException();
+        public IUIAutomationCondition CreateAndCondition(IUIAutomationCondition condition1, IUIAutomationCondition condition2) => new FakeCondition();
+        public void Slot26_CreateAndConditionFromArray() => throw new NotSupportedException();
+        public void Slot27_CreateAndConditionFromNativeArray() => throw new NotSupportedException();
+        public void Slot29_CreateOrConditionFromArray() => throw new NotSupportedException();
+        public void Slot30_CreateOrConditionFromNativeArray() => throw new NotSupportedException();
+        public void Slot31_CreateNotCondition() => throw new NotSupportedException();
+        public void Slot32_AddAutomationEventHandler() => throw new NotSupportedException();
+        public void Slot33_RemoveAutomationEventHandler() => throw new NotSupportedException();
+        public void Slot34_AddPropertyChangedEventHandlerNativeArray() => throw new NotSupportedException();
+        public void Slot35_AddPropertyChangedEventHandler() => throw new NotSupportedException();
+        public void Slot36_RemovePropertyChangedEventHandler() => throw new NotSupportedException();
+        public void AddStructureChangedEventHandler(IUIAutomationElement element, UiaTreeScope scope, IUIAutomationCacheRequest? cacheRequest, IUIAutomationStructureChangedEventHandler handler) { }
+        public void RemoveStructureChangedEventHandler(IUIAutomationElement element, IUIAutomationStructureChangedEventHandler handler) { }
     }
 }

@@ -139,14 +139,14 @@ public class NotificationMonitorAndPopupTests
     }
 
     [Fact]
-    public void ComputePollIntervalUsesFast1000MsAndBacksOffTo2Seconds()
+    public void ComputePollIntervalUsesFast1000MsAndBacksOffTo10Seconds()
     {
         Assert.Equal(
             TimeSpan.FromMilliseconds(1000),
             NotificationMonitorService.ComputePollInterval(readSucceeded: true, phoneLinkRunning: true, TimeSpan.Zero));
 
         Assert.Equal(
-            TimeSpan.FromSeconds(2),
+            TimeSpan.FromSeconds(10),
             NotificationMonitorService.ComputePollInterval(readSucceeded: false, phoneLinkRunning: false, TimeSpan.Zero));
 
         Assert.Equal(
@@ -154,7 +154,7 @@ public class NotificationMonitorAndPopupTests
             NotificationMonitorService.ComputePollInterval(readSucceeded: false, phoneLinkRunning: true, TimeSpan.FromSeconds(2)));
 
         Assert.Equal(
-            TimeSpan.FromSeconds(2),
+            TimeSpan.FromSeconds(10),
             NotificationMonitorService.ComputePollInterval(readSucceeded: false, phoneLinkRunning: true, TimeSpan.FromSeconds(5)));
 
         Assert.Equal(
@@ -168,7 +168,8 @@ public class NotificationMonitorAndPopupTests
         Assert.True(NotificationMonitorService.UiaDebounceDelay <= TimeSpan.FromMilliseconds(15));
         Assert.True(NotificationMonitorService.FallbackDebounceDelay <= TimeSpan.FromMilliseconds(25));
         Assert.Equal(TimeSpan.FromMilliseconds(1000), NotificationMonitorService.UiaPollFastInterval);
-        Assert.Equal(TimeSpan.FromSeconds(2), NotificationMonitorService.UiaPollBackoffInterval);
+        Assert.Equal(TimeSpan.FromSeconds(10), NotificationMonitorService.UiaPollBackoffInterval);
+        Assert.Equal(PhoneLinkNotificationReader.ReattachInterval, NotificationMonitorService.UiaPollBackoffInterval);
         Assert.Equal(3, PhoneLinkNotificationReader.FastPollMaxCards);
     }
 

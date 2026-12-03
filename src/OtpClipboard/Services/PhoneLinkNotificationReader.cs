@@ -8,6 +8,8 @@ using OtpClipboard.Desktop;
 
 namespace OtpClipboard.Services;
 
+internal readonly record struct PhoneLinkReadResult(IReadOnlyList<string>? Cards, bool PhoneLinkRunning);
+
 /// <summary>
 /// Fast cached native COM UIA3 reader and StructureChanged event watcher for Phone Link's NotificationsList.
 /// All UIA operations run on MTA worker threads and never navigate, focus, or modify Phone Link.
@@ -22,7 +24,10 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
     internal static readonly TimeSpan ReattachInterval = TimeSpan.FromSeconds(10);
 
     private readonly object _stateLock = new();
-    private readonly Lazy<IUIAutomation> _uia = new(Uia3.Create, LazyThreadSafetyMode.ExecutionAndPublication);
+    private readonly object _conditionsLock = new();
+    private readonly Lazy<IUIAutomation> _uia;
+    private CachedListConditions? _listConditions;
+    private bool _conditionsDisposed;
     private IUIAutomationElement? _cachedList;
     private int _cachedProcessId;
     private IntPtr _cachedWindowHandle;
@@ -32,10 +37,54 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
     private Action<long>? _onStructureChanged;
     private Action? _onAttached;
     private Timer? _reattachTimer;
+    private bool _reattachScheduled;
     private long _watchGeneration;
     private bool _monitoring;
     private bool _attaching;
     private bool _disposed;
+
+    internal PhoneLinkNotificationReader(Func<IUIAutomation>? uiaFactory = null)
+    {
+        _uia = new Lazy<IUIAutomation>(uiaFactory ?? Uia3.Create, LazyThreadSafetyMode.ExecutionAndPublication);
+    }
+
+    internal sealed class CachedListConditions : IDisposable
+    {
+        internal IUIAutomationCondition ListCondition { get; }
+        internal IUIAutomationCondition ScrollHostCondition { get; }
+        internal IUIAutomationCondition ListOrHostCondition { get; }
+
+        internal CachedListConditions(IUIAutomation uia)
+        {
+            IUIAutomationCondition? listCondition = null;
+            IUIAutomationCondition? scrollHostCondition = null;
+            IUIAutomationCondition? listOrHostCondition = null;
+            try
+            {
+                listCondition = uia.CreatePropertyCondition(UiaPropertyIds.AutomationId, NotificationsListAutomationId);
+                scrollHostCondition = uia.CreatePropertyCondition(UiaPropertyIds.AutomationId, NotificationsListScrollHostAutomationId);
+                listOrHostCondition = uia.CreateOrCondition(listCondition, scrollHostCondition);
+
+                ListCondition = listCondition;
+                ScrollHostCondition = scrollHostCondition;
+                ListOrHostCondition = listOrHostCondition;
+            }
+            catch
+            {
+                Uia3.Release(listOrHostCondition);
+                Uia3.Release(scrollHostCondition);
+                Uia3.Release(listCondition);
+                throw;
+            }
+        }
+
+        public void Dispose()
+        {
+            Uia3.Release(ListOrHostCondition);
+            Uia3.Release(ScrollHostCondition);
+            Uia3.Release(ListCondition);
+        }
+    }
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetPackageFamilyName(SafeProcessHandle process, ref uint length, StringBuilder family);
@@ -70,6 +119,7 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
             generation = ++_watchGeneration;
             _reattachTimer ??= new Timer(OnReattachTimer);
             _reattachTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+            _reattachScheduled = false;
         }
 
         QueueAttach(generation);
@@ -88,6 +138,7 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
             _onStructureChanged = null;
             _onAttached = null;
             _reattachTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+            _reattachScheduled = false;
 
             subscribed = _subscribedElement;
             handler = _structureHandler;
@@ -108,25 +159,27 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
 
     // Runs on an MTA worker. Only queries realized top-N notification cards.
     // Never navigates Phone Link, expands a conversation, or changes window state.
-    internal IReadOnlyList<string>? ReadCards(int maxCards = DefaultMaxCards)
+    internal PhoneLinkReadResult ReadCards(int maxCards = DefaultMaxCards)
     {
-        if (maxCards <= 0) return [];
-        if (IsDisposed()) return null;
+        if (maxCards <= 0) return new PhoneLinkReadResult([], PhoneLinkRunning: true);
+        if (IsDisposed()) return new PhoneLinkReadResult(null, PhoneLinkRunning: false);
 
+        bool phoneLinkRunning = false;
         for (int attempt = 0; attempt < 2; attempt++)
         {
-            var resolved = GetOrResolveNotificationsList();
+            var (resolved, running) = GetOrResolveNotificationsList();
+            phoneLinkRunning = running;
             if (resolved is null)
             {
                 InvalidateCacheAndReattachIfMonitoring();
-                return null;
+                return new PhoneLinkReadResult(null, phoneLinkRunning);
             }
 
             try
             {
                 var cards = ReadTopCards(_uia.Value, resolved.Value.Element, maxCards);
                 EnsureSubscribedIfMonitoring(resolved.Value.Element, resolved.Value.ProcessId, resolved.Value.WindowHandle);
-                return cards;
+                return new PhoneLinkReadResult(cards, PhoneLinkRunning: true);
             }
             catch (Exception ex) when (IsTransientUiaException(ex))
             {
@@ -134,7 +187,7 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
             }
         }
 
-        return null;
+        return new PhoneLinkReadResult(null, phoneLinkRunning);
     }
 
     internal static bool ShouldInvalidateCache(int cachedPid, IntPtr cachedHwnd, int currentPid, IntPtr currentHwnd) =>
@@ -186,34 +239,43 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
         return rows;
     }
 
-    private (IUIAutomationElement Element, int ProcessId, IntPtr WindowHandle)? GetOrResolveNotificationsList()
+    internal CachedListConditions? GetOrCreateListConditions()
+    {
+        lock (_conditionsLock)
+        {
+            if (_conditionsDisposed) return null;
+            return _listConditions ??= new CachedListConditions(_uia.Value);
+        }
+    }
+
+    private ((IUIAutomationElement Element, int ProcessId, IntPtr WindowHandle)? Resolved, bool PhoneLinkRunning) GetOrResolveNotificationsList()
     {
         IUIAutomationElement? cached;
         int cachedPid;
         IntPtr cachedHwnd;
         lock (_stateLock)
         {
-            if (_disposed) return null;
+            if (_disposed) return (null, false);
             cached = _cachedList;
             cachedPid = _cachedProcessId;
             cachedHwnd = _cachedWindowHandle;
         }
 
         if (cached is not null && IsCachedWindowValid(cachedPid, cachedHwnd))
-            return (cached, cachedPid, cachedHwnd);
+            return ((cached, cachedPid, cachedHwnd), true);
 
-        var resolved = ResolveNotificationsList(_uia.Value);
-        if (resolved is null) return null;
+        var (resolved, phoneLinkRunning) = ResolveNotificationsList();
+        if (resolved is null) return (null, phoneLinkRunning);
 
         lock (_stateLock)
         {
-            if (_disposed) return null;
+            if (_disposed) return (null, false);
             _cachedList = resolved.Value.Element;
             _cachedProcessId = resolved.Value.ProcessId;
             _cachedWindowHandle = resolved.Value.WindowHandle;
         }
 
-        return resolved;
+        return (resolved, true);
     }
 
     private static bool IsCachedWindowValid(int cachedPid, IntPtr cachedHwnd)
@@ -224,92 +286,87 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
         return windowPid == (uint)cachedPid;
     }
 
-    private static (IUIAutomationElement Element, int ProcessId, IntPtr WindowHandle)? ResolveNotificationsList(IUIAutomation uia)
+    private ((IUIAutomationElement Element, int ProcessId, IntPtr WindowHandle)? Resolved, bool PhoneLinkRunning) ResolveNotificationsList()
     {
-        IUIAutomationCondition? listCondition = null;
-        IUIAutomationCondition? scrollHostCondition = null;
-        IUIAutomationCondition? listOrHostCondition = null;
+        bool phoneLinkRunning = false;
+        Process[] processes = Process.GetProcessesByName("PhoneExperienceHost");
+        if (processes.Length == 0)
+            return (null, false);
 
         try
         {
-            listCondition = uia.CreatePropertyCondition(UiaPropertyIds.AutomationId, NotificationsListAutomationId);
-            scrollHostCondition = uia.CreatePropertyCondition(UiaPropertyIds.AutomationId, NotificationsListScrollHostAutomationId);
-            listOrHostCondition = uia.CreateOrCondition(listCondition, scrollHostCondition);
-
-            foreach (Process process in Process.GetProcessesByName("PhoneExperienceHost"))
+            foreach (Process process in processes)
             {
-                using (process)
+                try
                 {
-                    try
+                    uint size = 128;
+                    var family = new StringBuilder((int)size);
+                    if (GetPackageFamilyName(process.SafeHandle, ref size, family) != 0 ||
+                        family.ToString() != NotificationSource.PhoneLinkPackageFamilyName)
                     {
-                        uint size = 128;
-                        var family = new StringBuilder((int)size);
-                        if (GetPackageFamilyName(process.SafeHandle, ref size, family) != 0 ||
-                            family.ToString() != NotificationSource.PhoneLinkPackageFamilyName)
-                        {
-                            continue;
-                        }
-
-                        // Process.MainWindowHandle returns 0 when Phone Link is minimized or cloaked.
-                        // Enumerate all top-level windows for the process as a fallback.
-                        foreach (IntPtr hwnd in EnumerateProcessWindows(process))
-                        {
-                            IUIAutomationElement? root = null;
-                            try
-                            {
-                                root = uia.ElementFromHandle(hwnd);
-                                if (root is null || root.CurrentProcessId != process.Id) continue;
-
-                                var match = root.FindFirst(UiaTreeScope.Descendants, listOrHostCondition);
-                                if (match is null) continue;
-
-                                // Prefer the inner NotificationsList when NotificationsListScrollHost was matched first.
-                                if (string.Equals(match.CurrentAutomationId, NotificationsListScrollHostAutomationId, StringComparison.Ordinal))
-                                {
-                                    var innerList = match.FindFirst(UiaTreeScope.Descendants, listCondition);
-                                    if (innerList is not null)
-                                    {
-                                        Uia3.Release(match);
-                                        match = innerList;
-                                    }
-                                }
-
-                                return (match, process.Id, hwnd);
-                            }
-                            catch (Exception ex) when (IsTransientUiaException(ex))
-                            {
-                                // Try next top-level window for this process.
-                            }
-                            finally
-                            {
-                                Uia3.Release(root);
-                            }
-                        }
+                        continue;
                     }
-                    catch (Exception ex) when (IsTransientUiaException(ex))
+
+                    phoneLinkRunning = true;
+
+                    // Process.MainWindowHandle returns 0 when Phone Link is minimized or cloaked.
+                    // Enumerate all top-level windows for the process as a fallback.
+                    var windows = EnumerateProcessWindows(process);
+                    if (windows.Count == 0)
+                        continue;
+
+                    var conditions = GetOrCreateListConditions();
+                    if (conditions is null)
+                        return (null, phoneLinkRunning);
+
+                    var uia = _uia.Value;
+                    foreach (IntPtr hwnd in windows)
                     {
-                        return null;
+                        IUIAutomationElement? root = null;
+                        try
+                        {
+                            root = uia.ElementFromHandle(hwnd);
+                            if (root is null || root.CurrentProcessId != process.Id) continue;
+
+                            var match = root.FindFirst(UiaTreeScope.Descendants, conditions.ListOrHostCondition);
+                            if (match is null) continue;
+
+                            // Prefer the inner NotificationsList when NotificationsListScrollHost was matched first.
+                            if (string.Equals(match.CurrentAutomationId, NotificationsListScrollHostAutomationId, StringComparison.Ordinal))
+                            {
+                                var innerList = match.FindFirst(UiaTreeScope.Descendants, conditions.ListCondition);
+                                if (innerList is not null)
+                                {
+                                    Uia3.Release(match);
+                                    match = innerList;
+                                }
+                            }
+
+                            return ((match, process.Id, hwnd), true);
+                        }
+                        catch (Exception ex) when (IsTransientUiaException(ex))
+                        {
+                            // Try next top-level window for this process.
+                        }
+                        finally
+                        {
+                            Uia3.Release(root);
+                        }
                     }
                 }
+                catch (Exception ex) when (IsTransientUiaException(ex))
+                {
+                    return (null, phoneLinkRunning);
+                }
             }
-
-            return null;
         }
         finally
         {
-            Uia3.Release(listOrHostCondition);
-            Uia3.Release(scrollHostCondition);
-            Uia3.Release(listCondition);
+            foreach (Process process in processes)
+                process.Dispose();
         }
-    }
 
-    internal static bool IsPhoneLinkProcessRunning()
-    {
-        var processes = Process.GetProcessesByName("PhoneExperienceHost");
-        bool any = processes.Length > 0;
-        foreach (Process p in processes)
-            p.Dispose();
-        return any;
+        return (null, phoneLinkRunning);
     }
 
     private static List<IntPtr> EnumerateProcessWindows(Process process)
@@ -590,7 +647,7 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
         Action? onAttached = null;
         try
         {
-            var resolved = ResolveNotificationsList(_uia.Value);
+            var (resolved, _) = ResolveNotificationsList();
             if (resolved is not null)
             {
                 attached = TrySubscribeToElement(resolved.Value.Element, resolved.Value.ProcessId, resolved.Value.WindowHandle, generation, out onAttached);
@@ -610,9 +667,18 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
             {
                 _attaching = false;
                 if (_monitoring && !_disposed && generation == _watchGeneration && _subscribedElement is null)
-                    _reattachTimer?.Change(ReattachInterval, ReattachInterval);
+                {
+                    if (!_reattachScheduled)
+                    {
+                        _reattachTimer?.Change(ReattachInterval, ReattachInterval);
+                        _reattachScheduled = true;
+                    }
+                }
                 else
+                {
                     _reattachTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+                    _reattachScheduled = false;
+                }
             }
         }
 
@@ -675,6 +741,7 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
                 _structureHandler = handler;
                 _watchedProcess = newProcess;
                 _reattachTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+                _reattachScheduled = false;
                 onAttached = _onAttached;
                 committed = true;
             }
@@ -734,8 +801,11 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
                 _watchedProcess = null;
             }
 
-            if (_monitoring && !_disposed && generation == _watchGeneration && _subscribedElement is null)
+            if (_monitoring && !_disposed && generation == _watchGeneration && _subscribedElement is null && !_reattachScheduled)
+            {
                 _reattachTimer?.Change(ReattachInterval, ReattachInterval);
+                _reattachScheduled = true;
+            }
         }
 
         DetachWatchedProcess(watchedProcess);
@@ -764,7 +834,6 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
         IUIAutomationElement? subscribed;
         IUIAutomationStructureChangedEventHandler? handler;
         Process? watchedProcess;
-        bool shouldScheduleReattach;
 
         lock (_stateLock)
         {
@@ -780,9 +849,11 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
             watchedProcess = _watchedProcess;
             _watchedProcess = null;
 
-            shouldScheduleReattach = _monitoring && !_disposed;
-            if (shouldScheduleReattach)
+            if (_monitoring && !_disposed && !_attaching && !_reattachScheduled)
+            {
                 _reattachTimer?.Change(ReattachInterval, ReattachInterval);
+                _reattachScheduled = true;
+            }
         }
 
         DetachWatchedProcess(watchedProcess);
@@ -829,15 +900,26 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
     public void Dispose()
     {
         Timer? timer;
+        CachedListConditions? conditions;
         lock (_stateLock)
         {
             if (_disposed) return;
             _disposed = true;
             timer = _reattachTimer;
             _reattachTimer = null;
+            _reattachScheduled = false;
         }
 
         StopWatching();
         try { timer?.Dispose(); } catch { }
+
+        lock (_conditionsLock)
+        {
+            _conditionsDisposed = true;
+            conditions = _listConditions;
+            _listConditions = null;
+        }
+
+        conditions?.Dispose();
     }
 }

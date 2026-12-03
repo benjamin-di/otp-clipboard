@@ -18,7 +18,7 @@ public sealed class NotificationMonitorService : IDisposable
     internal static readonly TimeSpan FallbackDebounceDelay = TimeSpan.FromMilliseconds(25);
     internal static readonly TimeSpan UiaDebounceDelay = TimeSpan.FromMilliseconds(15);
     internal static readonly TimeSpan UiaPollFastInterval = TimeSpan.FromMilliseconds(1000);
-    internal static readonly TimeSpan UiaPollBackoffInterval = TimeSpan.FromSeconds(2);
+    internal static readonly TimeSpan UiaPollBackoffInterval = PhoneLinkNotificationReader.ReattachInterval;
     internal static readonly TimeSpan UiaPollErrorBackoffThreshold = TimeSpan.FromSeconds(5);
 
     private readonly UserNotificationListener _listener = UserNotificationListener.Current;
@@ -262,8 +262,9 @@ public sealed class NotificationMonitorService : IDisposable
                 if (AccessStatus != UserNotificationListenerAccessStatus.Allowed) return;
             }
 
-            var rows = await ReadPhoneLinkAsync(_shutdown.Token);
+            var phoneLink = await ReadPhoneLinkAsync(_shutdown.Token);
             if (_disposed) return;
+            var rows = phoneLink.Cards;
             bool unavailable = rows is null;
             var newest = rows is null ? null : NotificationCode.NewestVisible(rows, CultureInfo.CurrentCulture);
 
@@ -358,7 +359,7 @@ public sealed class NotificationMonitorService : IDisposable
         }
     }
 
-    private void ScheduleNextUiaPoll(MonitoringSession session, bool readSucceeded)
+    private void ScheduleNextUiaPoll(MonitoringSession session, bool readSucceeded, bool phoneLinkRunning)
     {
         TimeSpan delay;
         lock (_fallbackGate)
@@ -374,8 +375,7 @@ public sealed class NotificationMonitorService : IDisposable
                 long now = Stopwatch.GetTimestamp();
                 if (_pollFailureStartedAt == 0) _pollFailureStartedAt = now;
                 TimeSpan errorDuration = Stopwatch.GetElapsedTime(_pollFailureStartedAt, now);
-                bool running = PhoneLinkNotificationReader.IsPhoneLinkProcessRunning();
-                delay = ComputePollInterval(readSucceeded: false, phoneLinkRunning: running, errorDuration);
+                delay = ComputePollInterval(readSucceeded: false, phoneLinkRunning: phoneLinkRunning, errorDuration);
             }
 
             try { _uiaPollTimer.Change(delay, Timeout.InfiniteTimeSpan); } catch { }
@@ -387,22 +387,22 @@ public sealed class NotificationMonitorService : IDisposable
         if (session != _session || _disposed) return;
         if (session.Scanning || AccessStatus != UserNotificationListenerAccessStatus.Allowed)
         {
-            ScheduleNextUiaPoll(session, readSucceeded: true);
+            ScheduleNextUiaPoll(session, readSucceeded: true, phoneLinkRunning: true);
             return;
         }
 
-        bool ok = false;
+        (bool ReadSucceeded, bool PhoneLinkRunning) poll = (false, false);
         session.Scanning = true;
         try
         {
-            ok = await ScanPhoneLinkAsync(session, pollAt, "UIA-Poll", PhoneLinkNotificationReader.FastPollMaxCards);
+            poll = await ScanPhoneLinkAsync(session, pollAt, "UIA-Poll", PhoneLinkNotificationReader.FastPollMaxCards);
         }
         finally
         {
             session.Scanning = false;
         }
 
-        ScheduleNextUiaPoll(session, ok);
+        ScheduleNextUiaPoll(session, poll.ReadSucceeded, poll.PhoneLinkRunning);
 
         if (session == _session && (session.RescanPhoneLinkAt != 0 || session.RescanToastsAt != 0))
         {
@@ -613,17 +613,19 @@ public sealed class NotificationMonitorService : IDisposable
         finally { session.Scanning = false; }
     }
 
-    private async Task<bool> ScanPhoneLinkAsync(MonitoringSession session, long eventAt, string trigger, int maxCards)
+    private async Task<(bool ReadSucceeded, bool PhoneLinkRunning)> ScanPhoneLinkAsync(MonitoringSession session, long eventAt, string trigger, int maxCards)
     {
-        var rows = await ReadPhoneLinkAsync(session.Token, maxCards);
-        if (session != _session || AccessStatus != UserNotificationListenerAccessStatus.Allowed) return rows is not null;
+        var read = await ReadPhoneLinkAsync(session.Token, maxCards);
+        var rows = read.Cards;
+        if (session != _session || AccessStatus != UserNotificationListenerAccessStatus.Allowed)
+            return (rows is not null, read.PhoneLinkRunning);
         var candidate = session.Cards.Observe(rows, CultureInfo.CurrentCulture);
         if (candidate is not null)
             await TryCopyAutomaticCodeAsync(session, candidate, showPopup: true, eventAt, trigger);
-        return rows is not null;
+        return (rows is not null, read.PhoneLinkRunning);
     }
 
-    private async Task<IReadOnlyList<string>?> ReadPhoneLinkAsync(CancellationToken token, int maxCards = PhoneLinkNotificationReader.DefaultMaxCards)
+    private async Task<PhoneLinkReadResult> ReadPhoneLinkAsync(CancellationToken token, int maxCards = PhoneLinkNotificationReader.DefaultMaxCards)
     {
         // A hung provider retains its single worker until it actually exits, even if
         // the caller times out or pauses. Never reuse a pre-resume snapshot.
@@ -635,12 +637,12 @@ public sealed class NotificationMonitorService : IDisposable
             var read = Task.Run(() =>
             {
                 try { return _phoneLinkUia.ReadCards(maxCards); }
-                catch (Exception ex) { BackgroundWork.Report("Read Phone Link cards", ex); return null; }
+                catch (Exception ex) { BackgroundWork.Report("Read Phone Link cards", ex); return new PhoneLinkReadResult(null, PhoneLinkRunning: false); }
                 finally { _phoneLinkReader.Release(); }
             });
             return await read.WaitAsync(deadline.Token);
         }
-        catch (OperationCanceledException) { return null; }
+        catch (OperationCanceledException) { return new PhoneLinkReadResult(null, PhoneLinkRunning: true); }
     }
 
     private async Task ScanToastsAsync(MonitoringSession session, long eventAt)
