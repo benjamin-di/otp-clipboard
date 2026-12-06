@@ -510,4 +510,87 @@ public class NotificationMonitorAndPopupTests
         Assert.Equal(TimeSpan.Zero, parsed.Offset);
         Assert.Equal(new DateTimeOffset(2026, 12, 6, 2, 15, 0, TimeSpan.Zero), parsed);
     }
+
+    [Fact]
+    public void UnlockLeaseFailsClosedWithoutHashAndGrantsSingleUseWhenTokenMatches()
+    {
+        Exception? failure = null;
+
+        var staThread = new Thread(() =>
+        {
+            try
+            {
+                using var dispatcher = new BackgroundDispatcher();
+                SynchronizationContext.SetSynchronizationContext(dispatcher);
+                using var clipboard = new ClipboardService(dispatcher);
+                using var monitor = new NotificationMonitorService(dispatcher, clipboard);
+                monitor.Preferences.ShowPopup = false;
+                monitor.Preferences.RequireUnlock = true;
+
+                string token = "WoodUnlockToken-0123456789ABCDEF";
+                string tokenHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(token))).ToLowerInvariant();
+
+                int lockedCount = 0;
+                monitor.LockedCodeReceived += (_, _) => lockedCount++;
+
+                Task work = Task.Run(async () =>
+                {
+                    var unlockReq = new Core.LocalBridgeRequest("op-autofill", null, null, Core.LocalBridgeProtocol.ActionUnlock, token, 60);
+
+                    // Fail closed when UnlockTokenHash is unset
+                    Assert.Equal(Core.LocalBridgeProtocol.ResponseRejected, await monitor.IngestFromLocalBridgeAsync(unlockReq));
+
+                    monitor.Preferences.UnlockTokenHash = tokenHash;
+
+                    // Reject wrong token
+                    var badReq = new Core.LocalBridgeRequest("op-autofill", null, null, Core.LocalBridgeProtocol.ActionUnlock, "WrongToken-0123456789ABCDEF0000", 60);
+                    Assert.Equal(Core.LocalBridgeProtocol.ResponseRejected, await monitor.IngestFromLocalBridgeAsync(badReq));
+
+                    // Grant single-use lease with valid token
+                    Assert.Equal(Core.LocalBridgeProtocol.ResponseOk, await monitor.IngestFromLocalBridgeAsync(unlockReq));
+
+                    // First OTP consumes lease and copies immediately (no LockedCodeReceived)
+                    Assert.Equal(Core.LocalBridgeProtocol.ResponseOk, await monitor.IngestFromLocalBridgeAsync(new Core.LocalBridgeRequest("iPhone", null, "519204")));
+                    Assert.Equal("519204", monitor.LastCopiedCode);
+                    Assert.Equal(0, lockedCount);
+
+                    // Second OTP is locked again (single-use lease exhausted)
+                    Assert.Equal(Core.LocalBridgeProtocol.ResponseOk, await monitor.IngestFromLocalBridgeAsync(new Core.LocalBridgeRequest("iPhone", null, "628315")));
+                    Assert.Equal("519204", monitor.LastCopiedCode);
+                    Assert.Equal(1, lockedCount);
+
+                    // Session lock revokes any active lease
+                    Assert.Equal(Core.LocalBridgeProtocol.ResponseOk, await monitor.IngestFromLocalBridgeAsync(unlockReq));
+                    monitor.SetSessionLocked(true);
+                    monitor.SetSessionLocked(false);
+                    Assert.Equal(Core.LocalBridgeProtocol.ResponseOk, await monitor.IngestFromLocalBridgeAsync(new Core.LocalBridgeRequest("iPhone", null, "739426")));
+                    Assert.Equal(2, lockedCount);
+                });
+
+                var deadline = DateTime.UtcNow.AddSeconds(10);
+                while (!work.IsCompleted && DateTime.UtcNow < deadline)
+                {
+                    dispatcher.Drain();
+                    while (NativeMethods.PeekMessage(out var msg, IntPtr.Zero, 0, 0, NativeMethods.PM_REMOVE))
+                    {
+                        NativeMethods.TranslateMessage(ref msg);
+                        NativeMethods.DispatchMessage(ref msg);
+                    }
+                    Thread.Sleep(10);
+                }
+                dispatcher.Drain();
+                Assert.True(work.IsCompletedSuccessfully, work.Exception?.ToString() ?? "Work did not complete.");
+            }
+            catch (Exception ex)
+            {
+                failure = ex;
+            }
+        });
+
+        staThread.SetApartmentState(ApartmentState.STA);
+        staThread.Start();
+        Assert.True(staThread.Join(TimeSpan.FromSeconds(15)), "STA thread timed out.");
+        if (failure is not null)
+            throw failure;
+    }
 }

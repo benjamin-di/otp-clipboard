@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using OtpClipboard.Core;
 using Windows.UI.Notifications;
 using Windows.UI.Notifications.Management;
@@ -29,6 +31,9 @@ public sealed class NotificationMonitorService : IDisposable
     private readonly SynchronizationContext _uiContext;
     private readonly string _localBridgePipeName;
     private readonly object _bridgeGate = new();
+    private readonly object _unlockLeaseGate = new();
+    private long _unlockLeaseExpiresAt;
+    private int _unlockLeaseUsesRemaining;
     private readonly CancellationTokenSource _shutdown = new();
     private readonly HashSet<uint> _seen = [];
     private readonly Queue<uint> _seenOrder = new();
@@ -292,6 +297,7 @@ public sealed class NotificationMonitorService : IDisposable
         _sessionLocked = locked;
         if (locked)
         {
+            RevokeUnlockLease();
             string? previousCode = LastCopiedCode;
             LastCopiedCode = null;
             _clipboard.ClearNowIfMatches(previousCode);
@@ -393,6 +399,13 @@ public sealed class NotificationMonitorService : IDisposable
 
         if (_disposed) return LocalBridgeProtocol.ResponseRejected;
         if (IsPaused || _sessionLocked) return LocalBridgeProtocol.ResponsePaused;
+
+        if (string.Equals(request.Action, LocalBridgeProtocol.ActionUnlock, StringComparison.OrdinalIgnoreCase))
+        {
+            return TryGrantUnlockLease(request.UnlockToken, request.UnlockTtlSeconds)
+                ? LocalBridgeProtocol.ResponseOk
+                : LocalBridgeProtocol.ResponseRejected;
+        }
 
         string code;
         if (!string.IsNullOrWhiteSpace(request.Text))
@@ -1209,6 +1222,64 @@ public sealed class NotificationMonitorService : IDisposable
         return tcs.Task;
     }
 
+    internal bool TryGrantUnlockLease(string? token, int? ttlSeconds)
+    {
+        if (_disposed || _sessionLocked || !LocalBridgeProtocol.IsValidUnlockToken(token))
+            return false;
+
+        string? expectedHex = AppPreferences.NormalizeTokenHash(Preferences.UnlockTokenHash);
+        if (expectedHex is null)
+            return false;
+
+        byte[] expectedBytes = Convert.FromHexString(expectedHex);
+        byte[] actualBytes = SHA256.HashData(Encoding.UTF8.GetBytes(token!));
+        if (!CryptographicOperations.FixedTimeEquals(expectedBytes, actualBytes))
+            return false;
+
+        int clampedTtl = Math.Clamp(
+            ttlSeconds ?? LocalBridgeProtocol.DefaultUnlockTtlSeconds,
+            LocalBridgeProtocol.MinUnlockTtlSeconds,
+            LocalBridgeProtocol.MaxUnlockTtlSeconds);
+        long now = Stopwatch.GetTimestamp();
+        long expiresAt = now + (long)(clampedTtl * (double)Stopwatch.Frequency);
+
+        lock (_unlockLeaseGate)
+        {
+            _unlockLeaseExpiresAt = expiresAt;
+            _unlockLeaseUsesRemaining = 1;
+        }
+
+        return true;
+    }
+
+    internal bool TryConsumeUnlockLease()
+    {
+        long now = Stopwatch.GetTimestamp();
+        lock (_unlockLeaseGate)
+        {
+            if (_unlockLeaseUsesRemaining <= 0 || now > _unlockLeaseExpiresAt)
+            {
+                _unlockLeaseUsesRemaining = 0;
+                _unlockLeaseExpiresAt = 0;
+                return false;
+            }
+
+            _unlockLeaseUsesRemaining--;
+            if (_unlockLeaseUsesRemaining == 0)
+                _unlockLeaseExpiresAt = 0;
+            return true;
+        }
+    }
+
+    internal void RevokeUnlockLease()
+    {
+        lock (_unlockLeaseGate)
+        {
+            _unlockLeaseUsesRemaining = 0;
+            _unlockLeaseExpiresAt = 0;
+        }
+    }
+
     private async Task<bool> CopyCodeOnUiThreadAsync(
         NotificationCode candidate,
         bool showPopup,
@@ -1221,12 +1292,19 @@ public sealed class NotificationMonitorService : IDisposable
         bool skipUnlock = bypassUnlockGate || candidate.BypassUnlockGate;
         if (Preferences.RequireUnlock && !skipUnlock)
         {
-            if (eventAt != 0) LastEventToClipboard = Stopwatch.GetElapsedTime(eventAt, Stopwatch.GetTimestamp());
-            LastCopyTrigger = trigger;
-            LastStatusText = "Unlock required";
-            RaiseLockedCodeReceived(candidate.Code, candidate.Source);
-            RaiseStateChanged();
-            return true;
+            if (TryConsumeUnlockLease())
+            {
+                trigger = $"{trigger} (Lease)";
+            }
+            else
+            {
+                if (eventAt != 0) LastEventToClipboard = Stopwatch.GetElapsedTime(eventAt, Stopwatch.GetTimestamp());
+                LastCopyTrigger = trigger;
+                LastStatusText = "Unlock required";
+                RaiseLockedCodeReceived(candidate.Code, candidate.Source);
+                RaiseStateChanged();
+                return true;
+            }
         }
         var result = await _clipboard.TryCopyAsync(candidate.Code, Preferences.AutoClearClipboard, token, writtenAt =>
         {

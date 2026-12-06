@@ -21,6 +21,11 @@ public sealed class AppPreferences
     public bool AllowLocalBridgePipe { get; set; } = false;
     public bool RequireUnlock { get; set; } = false;
     public bool WatchLocalOutlook { get; set; } = true;
+    /// <summary>
+    /// Optional 64-char lowercase hex SHA-256 hash of a pre-shared unlock token (held in 1Password)
+    /// that authorizes a single-use, short-lived unlock lease over the local bridge pipe.
+    /// </summary>
+    public string? UnlockTokenHash { get; set; }
 
     public const string FileName = "preferences.cfg";
     internal const string LegacyFileName = "preferences.json";
@@ -112,6 +117,7 @@ public sealed class AppPreferences
             AllowLocalBridgePipe = AllowLocalBridgePipe,
             RequireUnlock = RequireUnlock,
             WatchLocalOutlook = WatchLocalOutlook,
+            UnlockTokenHash = NormalizeTokenHash(UnlockTokenHash),
         });
 
         await FileGate.WaitAsync();
@@ -125,13 +131,33 @@ public sealed class AppPreferences
         }
     }
 
-    internal static string FormatKeyValue(AppPreferences prefs) =>
-        $"PhoneLinkOnly={(prefs.PhoneLinkOnly ? "true" : "false")}\n" +
-        $"ShowPopup={(prefs.ShowPopup ? "true" : "false")}\n" +
-        $"AutoClearClipboard={(prefs.AutoClearClipboard ? "true" : "false")}\n" +
-        $"AllowLocalBridgePipe={(prefs.AllowLocalBridgePipe ? "true" : "false")}\n" +
-        $"RequireUnlock={(prefs.RequireUnlock ? "true" : "false")}\n" +
-        $"WatchLocalOutlook={(prefs.WatchLocalOutlook ? "true" : "false")}\n";
+    internal static string FormatKeyValue(AppPreferences prefs)
+    {
+        string? normalizedHash = NormalizeTokenHash(prefs.UnlockTokenHash);
+        string body =
+            $"PhoneLinkOnly={(prefs.PhoneLinkOnly ? "true" : "false")}\n" +
+            $"ShowPopup={(prefs.ShowPopup ? "true" : "false")}\n" +
+            $"AutoClearClipboard={(prefs.AutoClearClipboard ? "true" : "false")}\n" +
+            $"AllowLocalBridgePipe={(prefs.AllowLocalBridgePipe ? "true" : "false")}\n" +
+            $"RequireUnlock={(prefs.RequireUnlock ? "true" : "false")}\n" +
+            $"WatchLocalOutlook={(prefs.WatchLocalOutlook ? "true" : "false")}\n";
+        if (normalizedHash is not null)
+            body += $"UnlockTokenHash={normalizedHash}\n";
+        return body;
+    }
+
+    internal static string? NormalizeTokenHash(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        string trimmed = raw.Trim();
+        if (trimmed.Length != 64) return null;
+        foreach (char c in trimmed)
+        {
+            bool isHex = (c is >= '0' and <= '9') || (c is >= 'a' and <= 'f') || (c is >= 'A' and <= 'F');
+            if (!isHex) return null;
+        }
+        return trimmed.ToLowerInvariant();
+    }
 
     internal static AppPreferences ParseKeyValue(string content)
     {
@@ -147,6 +173,11 @@ public sealed class AppPreferences
 
             string key = trimmed[..sep].Trim();
             string rawValue = trimmed[(sep + 1)..].Trim();
+            if (key.Equals(nameof(UnlockTokenHash), StringComparison.OrdinalIgnoreCase))
+            {
+                prefs.UnlockTokenHash = NormalizeTokenHash(rawValue);
+                continue;
+            }
             if (!bool.TryParse(rawValue, out bool value)) continue;
 
             ApplyKey(prefs, key, value);

@@ -97,4 +97,30 @@ public class LocalBridgeProtocolTests
         Assert.Throws<ArgumentException>(() =>
             LocalBridgeProtocol.Format(new LocalBridgeRequest("CLI", new string('A', LocalBridgeProtocol.MaxFrameBytes), null)));
     }
+
+    [Fact]
+    public void UnlockRequestRoundTripsAndRejectsMalformedVariants()
+    {
+        var req = new LocalBridgeRequest(
+            Source: "op-autofill",
+            Text: null,
+            Code: null,
+            Action: LocalBridgeProtocol.ActionUnlock,
+            UnlockToken: "AbCdEfGhIjKlMnOpQrStUvWxYz012345",
+            UnlockTtlSeconds: 90);
+
+        byte[] encoded = LocalBridgeProtocol.EncodeUtf8(req);
+        Assert.True(LocalBridgeProtocol.TryParse(encoded, out LocalBridgeRequest? parsed));
+        Assert.NotNull(parsed);
+        Assert.Equal(LocalBridgeProtocol.ActionUnlock, parsed!.Action);
+        Assert.Equal("op-autofill", parsed.Source);
+        Assert.Equal("AbCdEfGhIjKlMnOpQrStUvWxYz012345", parsed.UnlockToken);
+        Assert.Equal(90, parsed.UnlockTtlSeconds);
+
+        // Reject short token, out-of-range TTL, or mixed code+action
+        Assert.False(LocalBridgeProtocol.TryParse("action=unlock\ntoken=short\n\n", out _));
+        Assert.False(LocalBridgeProtocol.TryParse("action=unlock\ntoken=AbCdEfGhIjKlMnOpQrStUvWxYz012345\nttl=999\n\n", out _));
+        Assert.False(LocalBridgeProtocol.TryParse("action=unlock\ntoken=AbCdEfGhIjKlMnOpQrStUvWxYz012345\ncode=123456\n\n", out _));
+        Assert.False(LocalBridgeProtocol.TryParse("token=AbCdEfGhIjKlMnOpQrStUvWxYz012345\ncode=123456\n\n", out _));
+    }
 }

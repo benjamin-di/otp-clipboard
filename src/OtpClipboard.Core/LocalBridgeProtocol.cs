@@ -3,9 +3,16 @@ using System.Text;
 namespace OtpClipboard.Core;
 
 /// <summary>
-/// Represents a single local-bridge OTP ingest request decoded from the UTF-8 key=value wire protocol.
+/// Represents a single local-bridge request decoded from the UTF-8 key=value wire protocol
+/// (either an OTP ingest request or an authenticated single-use unlock lease request).
 /// </summary>
-public sealed record LocalBridgeRequest(string Source, string? Text, string? Code);
+public sealed record LocalBridgeRequest(
+    string Source,
+    string? Text,
+    string? Code,
+    string? Action = null,
+    string? UnlockToken = null,
+    int? UnlockTtlSeconds = null);
 
 /// <summary>
 /// Minimal, allocation-bounded UTF-8 key=value wire protocol for the local named-pipe bridge.
@@ -17,6 +24,13 @@ public static class LocalBridgeProtocol
     public const int MaxFrameBytes = 16_384;
     public const int MaxSourceLength = 32;
     public const string DefaultSource = "Local Bridge";
+
+    public const string ActionUnlock = "unlock";
+    public const int MinUnlockTtlSeconds = 5;
+    public const int MaxUnlockTtlSeconds = 120;
+    public const int DefaultUnlockTtlSeconds = 90;
+    public const int MinUnlockTokenLength = 16;
+    public const int MaxUnlockTokenLength = 256;
 
     public const string ResponseOk = "OK";
     public const string ResponseDuplicate = "DUPLICATE";
@@ -64,12 +78,55 @@ public static class LocalBridgeProtocol
     }
 
     /// <summary>
+    /// Validates an unlock token (16-256 printable non-whitespace ASCII characters).
+    /// </summary>
+    public static bool IsValidUnlockToken(string? token)
+    {
+        if (token is null || token.Length is < MinUnlockTokenLength or > MaxUnlockTokenLength) return false;
+        foreach (char c in token)
+        {
+            if (c is <= ' ' or > '~') return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
     /// Formats a request as a UTF-8 LF-delimited key=value frame terminated by an empty line (<c>\n\n</c>).
     /// Throws <see cref="ArgumentException"/> if the request is invalid or exceeds <see cref="MaxFrameBytes"/>.
     /// </summary>
     public static string Format(LocalBridgeRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
+
+        var sb = new StringBuilder(256);
+        string source = NormalizeSource(request.Source);
+
+        if (string.Equals(request.Action, ActionUnlock, StringComparison.OrdinalIgnoreCase))
+        {
+            if (!IsValidUnlockToken(request.UnlockToken))
+                throw new ArgumentException("Unlock token must be 16-256 printable non-whitespace ASCII characters.", nameof(request));
+            if (request.Text is not null || request.Code is not null)
+                throw new ArgumentException("Unlock request must not include text or code.", nameof(request));
+
+            int ttl = request.UnlockTtlSeconds ?? DefaultUnlockTtlSeconds;
+            if (ttl is < MinUnlockTtlSeconds or > MaxUnlockTtlSeconds)
+                throw new ArgumentException($"Unlock TTL must be between {MinUnlockTtlSeconds} and {MaxUnlockTtlSeconds} seconds.", nameof(request));
+
+            sb.Append("action=").Append(ActionUnlock).Append('\n');
+            sb.Append("source=").Append(EscapeValue(source)).Append('\n');
+            sb.Append("token=").Append(request.UnlockToken!).Append('\n');
+            sb.Append("ttl=").Append(ttl).Append('\n');
+            sb.Append('\n');
+
+            string unlockFrame = sb.ToString();
+            if (StrictUtf8.GetByteCount(unlockFrame) > MaxFrameBytes)
+                throw new ArgumentException($"Encoded frame exceeds {MaxFrameBytes} bytes.", nameof(request));
+            return unlockFrame;
+        }
+
+        if (!string.IsNullOrEmpty(request.Action))
+            throw new ArgumentException($"Unsupported action '{request.Action}'.", nameof(request));
 
         bool hasValidText = !string.IsNullOrWhiteSpace(request.Text);
         bool hasValidCode = IsValidCode(request.Code);
@@ -78,8 +135,6 @@ public static class LocalBridgeProtocol
         if (request.Code is not null && !hasValidCode)
             throw new ArgumentException("Code must be 4-8 ASCII digits.", nameof(request));
 
-        var sb = new StringBuilder(256);
-        string source = NormalizeSource(request.Source);
         sb.Append("source=").Append(EscapeValue(source)).Append('\n');
 
         if (hasValidText)
@@ -148,7 +203,11 @@ public static class LocalBridgeProtocol
         string? source = null;
         string? text = null;
         string? code = null;
+        string? action = null;
+        string? token = null;
+        int? ttlSeconds = null;
         bool sawCode = false;
+        bool sawTtl = false;
 
         int index = 0;
         int length = frame.Length;
@@ -188,11 +247,47 @@ public static class LocalBridgeProtocol
                 sawCode = true;
                 code = value;
             }
+            else if (key.Equals("action", StringComparison.OrdinalIgnoreCase))
+            {
+                action = value.Trim();
+            }
+            else if (key.Equals("token", StringComparison.OrdinalIgnoreCase))
+            {
+                token = value;
+            }
+            else if (key.Equals("ttl", StringComparison.OrdinalIgnoreCase))
+            {
+                sawTtl = true;
+                if (!int.TryParse(value.Trim(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int parsedTtl))
+                    return false;
+                ttlSeconds = parsedTtl;
+            }
             else
             {
                 return false;
             }
         }
+
+        if (string.Equals(action, ActionUnlock, StringComparison.OrdinalIgnoreCase))
+        {
+            if (text is not null || sawCode || !IsValidUnlockToken(token))
+                return false;
+            int resolvedTtl = ttlSeconds ?? DefaultUnlockTtlSeconds;
+            if (resolvedTtl is < MinUnlockTtlSeconds or > MaxUnlockTtlSeconds)
+                return false;
+
+            request = new LocalBridgeRequest(
+                Source: NormalizeSource(source),
+                Text: null,
+                Code: null,
+                Action: ActionUnlock,
+                UnlockToken: token,
+                UnlockTtlSeconds: resolvedTtl);
+            return true;
+        }
+
+        if (!string.IsNullOrEmpty(action) || token is not null || sawTtl)
+            return false;
 
         bool hasValidText = !string.IsNullOrWhiteSpace(text);
         bool hasValidCode = IsValidCode(code);
