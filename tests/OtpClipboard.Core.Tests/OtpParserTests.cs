@@ -66,6 +66,11 @@ public sealed class OtpParserTests
     [InlineData("Messages\nYour verification code is 482910.\n\n@example.com #482910 %example.com", "482910")]
     [InlineData("HSBC\nYour one-time passcode is 739204. Do not share it.", "739204")]
     [InlineData("+1 555 0100\n【銀行】您的驗證碼為 519283，請勿透露。", "519283")]
+    // Email layouts: standalone line after period, "access your account:", asterisk divider, Markdown bold
+    [InlineData("Your verification code\nEnter this code to verify your email and continue.\n\n618293\n\nThis code expires on 04 Dec 2026 at 06:30:05 UTC.", "618293")]
+    [InlineData("If this login was legitimate, use this verification code to access your account: 839471", "839471")]
+    [InlineData("************\n603987 Your verification code of ExampleShop. Valid for 90 seconds.", "603987")]
+    [InlineData("Your verification code is **482910**.", "482910")]
     public void Extract_ValidOtpMessages_ReturnsNormalizedDigits(string message, string expected)
     {
         Assert.Equal(expected, OtpParser.Extract(message));
@@ -112,6 +117,12 @@ public sealed class OtpParserTests
     [InlineData("Your request failed with error code 5000. Contact support.")]
     [InlineData("HTTP status code: 4040 returned by upstream.")]
     [InlineData("Wire details: sort code 123456, branch code 0123.")]
+    // Hex status codes, URLs with issue IDs, cross-line numbers, date/copyright years
+    [InlineData("Invalid Windows Hello PIN / gesture (0xc000006d / 0xc0000380)")]
+    [InlineData("Example Code comment https://github.com/example/repo/issues/41049#issuecomment-7442847066")]
+    [InlineData("Code summary:\n100\n200\nEnd of report.")]
+    [InlineData("This code expires on 04 Dec 2026. Copyright © 2026 Example Inc.")]
+    [InlineData("Visual Studio Code release notes 2026")]
     // Ordinary chat messages
     [InlineData("Hey, are we still meeting at 1930 tonight?")]
     [InlineData("Room 4821 on the 4th floor, see you there!")]

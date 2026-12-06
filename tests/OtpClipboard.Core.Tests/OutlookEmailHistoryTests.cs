@@ -6,7 +6,7 @@ namespace OtpClipboard.Core.Tests;
 public sealed class OutlookEmailHistoryTests
 {
     [Fact]
-    public void FirstObserveSeedsExistingInboxWithoutCopying()
+    public void FirstObserveSeedsPreExistingInboxWithoutCopying()
     {
         var startedAt = new DateTimeOffset(2026, 12, 6, 10, 0, 0, TimeSpan.Zero);
         var history = new OutlookEmailHistory(startedAt);
@@ -16,8 +16,34 @@ public sealed class OutlookEmailHistoryTests
             new OutlookEmailMessage("entry-1", startedAt.AddSeconds(-5), "Sign-in code", "Your verification code is 482910."),
         };
 
-        Assert.Null(history.Observe(initial));
-        Assert.Null(history.Observe(initial));
+        Assert.False(history.IsSeen("entry-1"));
+        Assert.Null(history.Observe(initial, startedAt.AddSeconds(1)));
+        Assert.True(history.IsSeen("entry-1"));
+        Assert.Null(history.Observe(initial, startedAt.AddSeconds(2)));
+    }
+
+    [Fact]
+    public void FirstObserveAfterDelayedOutlookLaunchCapturesPostStartEmail()
+    {
+        var startedAt = new DateTimeOffset(2026, 12, 6, 10, 0, 0, TimeSpan.Zero);
+        var history = new OutlookEmailHistory(startedAt);
+
+        // Outlook wasn't running at startup (null), then launched at +10m with a fresh OTP email.
+        Assert.Null(history.Observe(null, startedAt.AddMinutes(1)));
+
+        var now = startedAt.AddMinutes(10);
+        var firstRead = new[]
+        {
+            new OutlookEmailMessage("old-prestart", startedAt.AddMinutes(-1), "Old", "Your verification code is 111111."),
+            new OutlookEmailMessage("fresh-poststart", now.AddSeconds(-5), "Fresh", "Your verification code is 839471."),
+        };
+
+        NotificationCode? code = history.Observe(firstRead, now);
+        Assert.NotNull(code);
+        Assert.Equal("839471", code.Code);
+        Assert.True(code.BypassUnlockGate);
+        Assert.True(history.IsSeen("old-prestart"));
+        Assert.True(history.IsSeen("fresh-poststart"));
     }
 
     [Fact]
@@ -26,36 +52,40 @@ public sealed class OutlookEmailHistoryTests
         var startedAt = new DateTimeOffset(2026, 12, 6, 10, 0, 0, TimeSpan.Zero);
         var history = new OutlookEmailHistory(startedAt);
 
-        Assert.Null(history.Observe([]));
+        Assert.Null(history.Observe([], startedAt));
 
+        var arrivedAt = startedAt.AddSeconds(12);
         var arrived = new[]
         {
-            new OutlookEmailMessage("entry-2", startedAt.AddSeconds(12), "Action required", "Use security code 739204 to sign in."),
+            new OutlookEmailMessage("entry-2", arrivedAt, "Action required", "Use security code 739204 to sign in."),
         };
 
-        NotificationCode? code = history.Observe(arrived);
+        NotificationCode? code = history.Observe(arrived, arrivedAt.AddSeconds(2));
         Assert.NotNull(code);
         Assert.Equal("739204", code.Code);
         Assert.Equal(NotificationSource.OutlookDisplayName, code.Source);
         Assert.True(code.BypassUnlockGate);
 
         // Same EntryId must not trigger a second time.
-        Assert.Null(history.Observe(arrived));
+        Assert.Null(history.Observe(arrived, arrivedAt.AddSeconds(5)));
     }
 
     [Fact]
-    public void OldUnseenEmailOutsideClockSkewToleranceIsIgnored()
+    public void OldUnseenEmailBeyondMaxAgeIsIgnoredAndMinReceivedAtAdvances()
     {
         var startedAt = new DateTimeOffset(2026, 12, 6, 10, 0, 0, TimeSpan.Zero);
         var history = new OutlookEmailHistory(startedAt);
-        Assert.Null(history.Observe([]));
+        Assert.Null(history.Observe([], startedAt));
 
-        var oldMail = new[]
+        // 2 hours later, an unseen email from 10:01 (after startedAt, but > 5 min old) must be ignored.
+        var twoHoursLater = startedAt.AddHours(2);
+        var stale = new[]
         {
-            new OutlookEmailMessage("entry-old", startedAt.AddMinutes(-10), "Code", "Your verification code is 123456."),
+            new OutlookEmailMessage("entry-stale", startedAt.AddMinutes(1), "Code", "Your verification code is 123456."),
         };
 
-        Assert.Null(history.Observe(oldMail));
+        Assert.Null(history.Observe(stale, twoHoursLater));
+        Assert.Equal(twoHoursLater - OutlookEmailHistory.DefaultMaxAge, history.ComputeMinReceivedAt(twoHoursLater));
     }
 
     [Fact]

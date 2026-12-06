@@ -499,6 +499,15 @@ public class NotificationMonitorAndPopupTests
     {
         using var reader = new ClassicOutlookReader();
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-        _ = await reader.ReadRecentInboxAsync(DateTimeOffset.Now, 1, cts.Token);
+        _ = await reader.ReadRecentInboxAsync(DateTimeOffset.Now, 1, isSeen: null, cts.Token);
+    }
+
+    [Fact]
+    public void ParseTableReceivedTimeTreatsUnspecifiedAsUtc()
+    {
+        var rawUtc = new DateTime(2026, 12, 6, 2, 15, 0, DateTimeKind.Unspecified);
+        DateTimeOffset parsed = ClassicOutlookReader.ParseTableReceivedTime(rawUtc);
+        Assert.Equal(TimeSpan.Zero, parsed.Offset);
+        Assert.Equal(new DateTimeOffset(2026, 12, 6, 2, 15, 0, TimeSpan.Zero), parsed);
     }
 }

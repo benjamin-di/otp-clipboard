@@ -13,7 +13,8 @@ function Resolve-DotNet {
         $sdks = & $userDotnet --list-sdks 2>$null
         if ($sdks -match '^8\.') { return $userDotnet }
     }
-    $sysDotnet = (Get-Command dotnet -ErrorAction SilentlyContinue)?.Source
+    $dotnetCmd = Get-Command dotnet -ErrorAction SilentlyContinue
+    $sysDotnet = if ($dotnetCmd) { $dotnetCmd.Source } else { $null }
     if ($sysDotnet) {
         $sdks = & $sysDotnet --list-sdks 2>$null
         if ($sdks -match '^8\.') { return $sysDotnet }
@@ -29,8 +30,12 @@ if ($devMode -ne 1) {
 $dotnet = Resolve-DotNet
 Write-Host "Using dotnet: $dotnet"
 
-# Stop any running instance so build/registration can replace files cleanly.
-Get-Process -Name 'OtpClipboard' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+# Stop any running instance and wait for file handles to release before building.
+$running = Get-Process -Name 'OtpClipboard' -ErrorAction SilentlyContinue
+if ($running) {
+    $running | Stop-Process -Force -ErrorAction SilentlyContinue
+    $running | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
+}
 
 Write-Host 'Building OtpClipboard (Release)...'
 & $dotnet build $projectFile -c Release --nologo

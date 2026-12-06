@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text;
 using OtpClipboard.Core;
 
 namespace OtpClipboard.Services;
@@ -15,20 +16,23 @@ internal interface ILocalOutlookReader : IDisposable
     Task<OutlookReadResult> ReadRecentInboxAsync(
         DateTimeOffset minReceivedAt,
         int maxItemsPerInbox,
+        Func<string, bool>? isSeen,
         CancellationToken cancellation);
 }
 
 /// <summary>
-/// Zero-dependency late-bound COM reader for an already-running Classic Outlook (OUTLOOK.EXE).
-/// Never launches Outlook, never modifies mail items, and releases every COM RCW immediately.
+/// Stateless, zero-dependency late-bound COM reader for an already-running Classic Outlook (OUTLOOK.EXE).
+/// Never launches Outlook (requires a live rctrl_renwnd32 window in the current session),
+/// uses folder.GetTable() + GetArray() for fast metadata scanning, skips GetItemFromID for seen
+/// EntryIDs or subject-only OTPs, and releases every COM RCW immediately so Outlook exits cleanly.
 /// </summary>
 internal sealed class ClassicOutlookReader : ILocalOutlookReader
 {
     private const int OlFolderInbox = 6;
-    private const int OlMailClass = 43;
+    private const string OutlookWindowClass = "rctrl_renwnd32";
     internal const int DefaultMaxItemsPerInbox = 5;
-    internal static readonly TimeSpan FastPollInterval = TimeSpan.FromSeconds(3);
-    internal static readonly TimeSpan BackoffPollInterval = TimeSpan.FromSeconds(15);
+    internal static readonly TimeSpan SafetyPollInterval = TimeSpan.FromSeconds(30);
+    internal static readonly TimeSpan BackoffPollInterval = TimeSpan.FromSeconds(30);
 
     private readonly object _workerGate = new();
     private BlockingCollection<ReadRequest>? _queue;
@@ -38,8 +42,11 @@ internal sealed class ClassicOutlookReader : ILocalOutlookReader
     private sealed record ReadRequest(
         DateTimeOffset MinReceivedAt,
         int MaxItemsPerInbox,
+        Func<string, bool>? IsSeen,
         CancellationToken Cancellation,
         TaskCompletionSource<OutlookReadResult> Completion);
+
+    private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
     [DllImport("ole32.dll", CharSet = CharSet.Unicode)]
     private static extern int CLSIDFromProgID(string lpszProgID, out Guid lpclsid);
@@ -47,15 +54,26 @@ internal sealed class ClassicOutlookReader : ILocalOutlookReader
     [DllImport("oleaut32.dll")]
     private static extern int GetActiveObject(ref Guid rclsid, IntPtr pvReserved, [MarshalAs(UnmanagedType.IUnknown)] out object? ppunk);
 
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
     public Task<OutlookReadResult> ReadRecentInboxAsync(
         DateTimeOffset minReceivedAt,
         int maxItemsPerInbox,
+        Func<string, bool>? isSeen,
         CancellationToken cancellation)
     {
         if (_disposed || cancellation.IsCancellationRequested)
             return Task.FromResult(new OutlookReadResult(null, OutlookRunning: false));
 
-        if (!IsClassicOutlookRunning())
+        if (!HasLiveClassicOutlookWindow())
             return Task.FromResult(new OutlookReadResult(null, OutlookRunning: false));
 
         var tcs = new TaskCompletionSource<OutlookReadResult>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -65,7 +83,8 @@ internal sealed class ClassicOutlookReader : ILocalOutlookReader
 
         try
         {
-            queue.Add(new ReadRequest(minReceivedAt, Math.Max(1, maxItemsPerInbox), cancellation, tcs));
+            if (!queue.TryAdd(new ReadRequest(minReceivedAt, Math.Max(1, maxItemsPerInbox), isSeen, cancellation, tcs)))
+                return Task.FromResult(new OutlookReadResult(null, OutlookRunning: true));
         }
         catch (InvalidOperationException)
         {
@@ -82,7 +101,7 @@ internal sealed class ClassicOutlookReader : ILocalOutlookReader
             if (_disposed) return null;
             if (_queue is not null) return _queue;
 
-            var queue = new BlockingCollection<ReadRequest>(boundedCapacity: 8);
+            var queue = new BlockingCollection<ReadRequest>(boundedCapacity: 4);
             var thread = new Thread(() => WorkerLoop(queue))
             {
                 IsBackground = true,
@@ -110,12 +129,13 @@ internal sealed class ClassicOutlookReader : ILocalOutlookReader
 
                 try
                 {
-                    request.Completion.TrySetResult(ReadRecentInboxOnSta(request.MinReceivedAt, request.MaxItemsPerInbox));
+                    request.Completion.TrySetResult(
+                        ReadRecentInboxOnSta(request.MinReceivedAt, request.MaxItemsPerInbox, request.IsSeen));
                 }
                 catch (Exception ex)
                 {
                     BackgroundWork.Report("Read Classic Outlook inbox", ex);
-                    request.Completion.TrySetResult(new OutlookReadResult(null, OutlookRunning: IsClassicOutlookRunning()));
+                    request.Completion.TrySetResult(new OutlookReadResult(null, OutlookRunning: HasLiveClassicOutlookWindow()));
                 }
             }
         }
@@ -129,9 +149,12 @@ internal sealed class ClassicOutlookReader : ILocalOutlookReader
         }
     }
 
-    private static OutlookReadResult ReadRecentInboxOnSta(DateTimeOffset minReceivedAt, int maxItemsPerInbox)
+    private static OutlookReadResult ReadRecentInboxOnSta(
+        DateTimeOffset minReceivedAt,
+        int maxItemsPerInbox,
+        Func<string, bool>? isSeen)
     {
-        if (!IsClassicOutlookRunning())
+        if (!HasLiveClassicOutlookWindow())
             return new OutlookReadResult(null, OutlookRunning: false);
 
         object? app = TryAttachRunningOutlook();
@@ -161,7 +184,7 @@ internal sealed class ClassicOutlookReader : ILocalOutlookReader
                         if (store is null) continue;
                         inbox = InvokeMethod(store, "GetDefaultFolder", OlFolderInbox);
                         if (inbox is null) continue;
-                        ReadFolderItems(inbox, minReceivedAt, maxItemsPerInbox, results);
+                        ReadFolderViaTable(session, inbox, minReceivedAt, maxItemsPerInbox, isSeen, results);
                         readAnyInbox = true;
                     }
                     catch
@@ -184,7 +207,7 @@ internal sealed class ClassicOutlookReader : ILocalOutlookReader
                     defaultInbox = InvokeMethod(session, "GetDefaultFolder", OlFolderInbox);
                     if (defaultInbox is not null)
                     {
-                        ReadFolderItems(defaultInbox, minReceivedAt, maxItemsPerInbox, results);
+                        ReadFolderViaTable(session, defaultInbox, minReceivedAt, maxItemsPerInbox, isSeen, results);
                         readAnyInbox = true;
                     }
                 }
@@ -206,67 +229,109 @@ internal sealed class ClassicOutlookReader : ILocalOutlookReader
         }
     }
 
-    private static void ReadFolderItems(
+    /// <summary>
+    /// Reads top-N Inbox metadata via folder.GetTable() + table.GetArray(N) in a single COM round-trip.
+    /// Outlook Table ReceivedTime values are UTC (DateTimeKind.Unspecified) and are converted accordingly.
+    /// </summary>
+    private static void ReadFolderViaTable(
+        object session,
         object inbox,
         DateTimeOffset minReceivedAt,
         int maxItemsPerInbox,
+        Func<string, bool>? isSeen,
         List<OutlookEmailMessage> results)
     {
-        object? items = null;
+        string? storeId = GetProperty(inbox, "StoreID") as string;
+        object? table = null;
+        object? columns = null;
         try
         {
-            items = GetProperty(inbox, "Items");
-            if (items is null) return;
-            if (!TryGetIntProperty(items, "Count", out int count) || count <= 0) return;
+            table = InvokeMethod(inbox, "GetTable");
+            if (table is null) return;
 
-            InvokeMethod(items, "Sort", "[ReceivedTime]", true);
-            int limit = Math.Min(count, maxItemsPerInbox);
-            for (int i = 1; i <= limit; i++)
+            columns = GetProperty(table, "Columns");
+            if (columns is null) return;
+
+            InvokeMethod(columns, "RemoveAll");
+            InvokeMethod(columns, "Add", "EntryID");
+            InvokeMethod(columns, "Add", "ReceivedTime");
+            InvokeMethod(columns, "Add", "MessageClass");
+            InvokeMethod(columns, "Add", "Subject");
+
+            InvokeMethod(table, "Sort", "ReceivedTime", true);
+            object? rawArray = InvokeMethod(table, "GetArray", maxItemsPerInbox);
+            if (rawArray is not Array rows || rows.Rank != 2) return;
+
+            int rowStart = rows.GetLowerBound(0);
+            int rowEnd = rows.GetUpperBound(0);
+            int colStart = rows.GetLowerBound(1);
+            if (rows.GetLength(1) < 4) return;
+
+            for (int r = rowStart; r <= rowEnd; r++)
             {
-                object? item = null;
-                try
+                string? entryId = rows.GetValue(r, colStart) as string;
+                if (string.IsNullOrWhiteSpace(entryId)) continue;
+
+                if (rows.GetValue(r, colStart + 1) is not DateTime rawReceived) continue;
+                DateTimeOffset receivedAt = ParseTableReceivedTime(rawReceived);
+                if (receivedAt < minReceivedAt) break;
+
+                string messageClass = rows.GetValue(r, colStart + 2) as string ?? string.Empty;
+                if (!messageClass.StartsWith("IPM.Note", StringComparison.OrdinalIgnoreCase)) continue;
+
+                if (isSeen?.Invoke(entryId) == true) continue;
+
+                string subject = rows.GetValue(r, colStart + 3) as string ?? string.Empty;
+
+                // Fast path: if the OTP is already in the subject, skip GetItemFromID completely.
+                if (OtpParser.ExtractFromEmail(subject, null) is not null)
                 {
-                    item = InvokeMethod(items, "Item", i);
-                    if (item is null) continue;
-                    if (!TryGetIntProperty(item, "Class", out int itemClass) || itemClass != OlMailClass)
-                        continue;
-
-                    if (GetProperty(item, "ReceivedTime") is not DateTime rawReceived)
-                        continue;
-
-                    DateTime localReceived = rawReceived.Kind == DateTimeKind.Utc
-                        ? rawReceived.ToLocalTime()
-                        : DateTime.SpecifyKind(rawReceived, DateTimeKind.Local);
-                    var receivedAt = new DateTimeOffset(localReceived);
-                    if (receivedAt < minReceivedAt)
-                        break;
-
-                    string? entryId = GetProperty(item, "EntryID") as string;
-                    if (string.IsNullOrWhiteSpace(entryId))
-                        continue;
-
-                    string subject = GetProperty(item, "Subject") as string ?? string.Empty;
-                    string body = GetProperty(item, "Body") as string ?? string.Empty;
-                    if (body.Length > OtpParser.MaxInputLength)
-                        body = body[..OtpParser.MaxInputLength];
-
-                    results.Add(new OutlookEmailMessage(entryId, receivedAt, subject, body));
+                    results.Add(new OutlookEmailMessage(entryId, receivedAt, subject, string.Empty));
+                    continue;
                 }
-                catch
-                {
-                    // Skip unreadable/encrypted/in-transit items without aborting the scan.
-                }
-                finally
-                {
-                    ReleaseCom(item);
-                }
+
+                string body = ReadMailBody(session, entryId, storeId);
+                results.Add(new OutlookEmailMessage(entryId, receivedAt, subject, body));
             }
         }
         finally
         {
-            ReleaseCom(items);
+            ReleaseCom(columns);
+            ReleaseCom(table);
         }
     }
+
+    private static string ReadMailBody(object session, string entryId, string? storeId)
+    {
+        object? item = null;
+        try
+        {
+            item = string.IsNullOrEmpty(storeId)
+                ? InvokeMethod(session, "GetItemFromID", entryId)
+                : InvokeMethod(session, "GetItemFromID", entryId, storeId);
+            if (item is null) return string.Empty;
+
+            string body = GetProperty(item, "Body") as string ?? string.Empty;
+            return body.Length > OtpParser.MaxInputLength ? body[..OtpParser.MaxInputLength] : body;
+        }
+        catch
+        {
+            return string.Empty;
+        }
+        finally
+        {
+            ReleaseCom(item);
+        }
+    }
+
+    internal static DateTimeOffset ParseTableReceivedTime(DateTime rawReceived) =>
+        rawReceived.Kind switch
+        {
+            DateTimeKind.Utc => new DateTimeOffset(rawReceived),
+            DateTimeKind.Local => new DateTimeOffset(rawReceived),
+            // Outlook Table.GetArray returns PR_MESSAGE_DELIVERY_TIME in UTC with Kind=Unspecified.
+            _ => new DateTimeOffset(DateTime.SpecifyKind(rawReceived, DateTimeKind.Utc)),
+        };
 
     private static object? TryAttachRunningOutlook()
     {
@@ -281,12 +346,10 @@ internal sealed class ClassicOutlookReader : ILocalOutlookReader
         }
         catch
         {
-            // Fall through to single-instance attach while OUTLOOK.EXE is confirmed running.
+            // Fall through to single-instance attach while a live Outlook window is confirmed.
         }
 
-        // Classic Outlook is a single-instance out-of-proc COM server; if ROT lookup
-        // returns MK_E_UNAVAILABLE, CoCreateInstance attaches to the already-running instance.
-        if (!IsClassicOutlookRunning())
+        if (!HasLiveClassicOutlookWindow())
             return null;
 
         try
@@ -300,18 +363,58 @@ internal sealed class ClassicOutlookReader : ILocalOutlookReader
         }
     }
 
-    internal static bool IsClassicOutlookRunning()
+    /// <summary>
+    /// Verifies that OUTLOOK.EXE is running in the current Windows session AND has a live
+    /// top-level Outlook window (rctrl_renwnd32), avoiding TOCTOU headless launches during shutdown.
+    /// </summary>
+    internal static bool HasLiveClassicOutlookWindow()
     {
+        int currentSessionId;
+        using (var self = Process.GetCurrentProcess())
+            currentSessionId = self.SessionId;
+
+        var outlookPids = new HashSet<uint>();
         Process[] processes = Process.GetProcessesByName("OUTLOOK");
         try
         {
-            return processes.Length > 0;
+            foreach (Process p in processes)
+            {
+                try
+                {
+                    if (p.SessionId == currentSessionId)
+                        outlookPids.Add((uint)p.Id);
+                }
+                catch { }
+            }
         }
         finally
         {
             foreach (Process p in processes)
                 p.Dispose();
         }
+
+        if (outlookPids.Count == 0)
+            return false;
+
+        bool foundWindow = false;
+        var className = new StringBuilder(64);
+        EnumWindows((hWnd, _) =>
+        {
+            GetWindowThreadProcessId(hWnd, out uint pid);
+            if (!outlookPids.Contains(pid))
+                return true;
+
+            className.Clear();
+            int len = GetClassName(hWnd, className, className.Capacity);
+            if (len > 0 && string.Equals(className.ToString(), OutlookWindowClass, StringComparison.OrdinalIgnoreCase))
+            {
+                foundWindow = true;
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+
+        return foundWindow;
     }
 
     private static object? GetProperty(object target, string name) =>

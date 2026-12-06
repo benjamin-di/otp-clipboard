@@ -22,6 +22,7 @@ public sealed class NotificationMonitorService : IDisposable
     internal static readonly TimeSpan UiaPollErrorBackoffThreshold = TimeSpan.FromSeconds(5);
     internal static readonly TimeSpan OutlookToastDebounceDelay = TimeSpan.FromMilliseconds(150);
     public static readonly TimeSpan BridgeDedupeWindow = TimeSpan.FromSeconds(60);
+    public static readonly TimeSpan OutlookDedupeWindow = TimeSpan.FromMinutes(2);
 
     private readonly UserNotificationListener _listener = UserNotificationListener.Current;
     private readonly ClipboardService _clipboard;
@@ -62,7 +63,7 @@ public sealed class NotificationMonitorService : IDisposable
     {
         internal readonly DateTimeOffset StartedAt = DateTimeOffset.Now;
         internal readonly PhoneLinkCardHistory Cards;
-        internal readonly OutlookEmailHistory OutlookEmails;
+        internal OutlookEmailHistory OutlookEmails;
         internal readonly RecentCodeDeduplicator RecentCodes;
         internal readonly Queue<(UserNotification Notification, long EventAt)> Pending = new();
         internal readonly CancellationTokenSource Stop = new();
@@ -74,6 +75,7 @@ public sealed class NotificationMonitorService : IDisposable
         internal long RescanToastsAt;
         internal long RescanOutlookAt;
         internal string RescanTrigger = "UIA-WPN";
+        internal string RescanOutlookTrigger = "Outlook-Toast";
         internal int RescanMaxCards = PhoneLinkNotificationReader.DefaultMaxCards;
 
         internal MonitoringSession(RecentCodeDeduplicator recentCodes)
@@ -348,12 +350,15 @@ public sealed class NotificationMonitorService : IDisposable
 
     public async Task SetWatchLocalOutlookAsync(bool value)
     {
+        bool changed = Preferences.WatchLocalOutlook != value;
         Preferences.WatchLocalOutlook = value;
         var session = _session;
-        if (session is not null)
+        if (session is not null && changed)
         {
             if (value)
             {
+                // Reset baseline on re-enable so emails received while disabled are not copied.
+                session.OutlookEmails = new OutlookEmailHistory(DateTimeOffset.Now);
                 StartOutlookMonitoring(session);
             }
             else
@@ -503,6 +508,7 @@ public sealed class NotificationMonitorService : IDisposable
                 var outlookRead = await ReadOutlookAsync(
                     now - OutlookEmailHistory.DefaultManualScanMaxAge,
                     ClassicOutlookReader.DefaultMaxItemsPerInbox,
+                    isSeen: null,
                     _shutdown.Token);
                 if (_disposed) return;
                 newest = NotificationCode.Newest(
@@ -1006,7 +1012,7 @@ public sealed class NotificationMonitorService : IDisposable
                 long pollAt = Stopwatch.GetTimestamp();
                 _uiContext.Post(_ => BackgroundWork.Run("Outlook COM poll",
                     () => PollOutlookOnceAsync(session, pollAt)), null);
-            }, null, ClassicOutlookReader.FastPollInterval, Timeout.InfiniteTimeSpan);
+            }, null, ClassicOutlookReader.SafetyPollInterval, Timeout.InfiniteTimeSpan);
         }
 
         BackgroundWork.Run("Seed Outlook inbox", () => ScanOutlookAsync(session, Stopwatch.GetTimestamp(), "Outlook-Seed"));
@@ -1047,7 +1053,7 @@ public sealed class NotificationMonitorService : IDisposable
             if (session != _session || _disposed || _outlookPollTimer is null || !Preferences.WatchLocalOutlook)
                 return;
             TimeSpan delay = outlookAvailable
-                ? ClassicOutlookReader.FastPollInterval
+                ? ClassicOutlookReader.SafetyPollInterval
                 : ClassicOutlookReader.BackoffPollInterval;
             try { _outlookPollTimer.Change(delay, Timeout.InfiniteTimeSpan); } catch { }
         }
@@ -1067,7 +1073,11 @@ public sealed class NotificationMonitorService : IDisposable
 
         if (session.ScanningOutlook)
         {
-            if (session.RescanOutlookAt == 0) session.RescanOutlookAt = eventAt;
+            if (session.RescanOutlookAt == 0)
+            {
+                session.RescanOutlookAt = eventAt;
+                session.RescanOutlookTrigger = trigger;
+            }
             return true;
         }
 
@@ -1083,18 +1093,24 @@ public sealed class NotificationMonitorService : IDisposable
                 if (session != _session || _disposed || !Preferences.WatchLocalOutlook)
                     return false;
 
-                DateTimeOffset minReceivedAt = session.StartedAt - OutlookEmailHistory.ClockSkewTolerance;
-                var read = await ReadOutlookAsync(minReceivedAt, ClassicOutlookReader.DefaultMaxItemsPerInbox, session.Token);
+                OutlookEmailHistory history = session.OutlookEmails;
+                DateTimeOffset now = DateTimeOffset.Now;
+                DateTimeOffset minReceivedAt = history.ComputeMinReceivedAt(now);
+                var read = await ReadOutlookAsync(
+                    minReceivedAt,
+                    ClassicOutlookReader.DefaultMaxItemsPerInbox,
+                    history.IsSeen,
+                    session.Token);
                 lastAvailable = read.Messages is not null;
                 if (session != _session || _disposed || !Preferences.WatchLocalOutlook)
                     return false;
 
-                var candidate = session.OutlookEmails.Observe(read.Messages);
+                var candidate = history.Observe(read.Messages, DateTimeOffset.Now);
                 if (candidate is not null)
                     await TryCopyAutomaticCodeAsync(session, candidate, showPopup: true, currentAt, currentTrigger);
 
                 currentAt = session.RescanOutlookAt;
-                currentTrigger = "Outlook-Toast";
+                currentTrigger = session.RescanOutlookTrigger;
             } while (session == _session && currentAt != 0);
         }
         finally
@@ -1108,22 +1124,34 @@ public sealed class NotificationMonitorService : IDisposable
     private async Task<OutlookReadResult> ReadOutlookAsync(
         DateTimeOffset minReceivedAt,
         int maxItemsPerInbox,
+        Func<string, bool>? isSeen,
         CancellationToken token)
     {
+        // Release _outlookReadGate only when the underlying STA read completes, never prematurely on timeout,
+        // so slow COM calls cannot pile up behind the semaphore.
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(5));
         try
         {
             await _outlookReadGate.WaitAsync(deadline.Token);
+            Task<OutlookReadResult> readTask;
             try
             {
-                return await _outlookReader.ReadRecentInboxAsync(minReceivedAt, maxItemsPerInbox, deadline.Token)
-                    .WaitAsync(deadline.Token);
+                readTask = _outlookReader.ReadRecentInboxAsync(minReceivedAt, maxItemsPerInbox, isSeen, deadline.Token);
             }
-            finally
+            catch
             {
                 _outlookReadGate.Release();
+                throw;
             }
+
+            _ = readTask.ContinueWith(
+                _ => _outlookReadGate.Release(),
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+
+            return await readTask.WaitAsync(deadline.Token);
         }
         catch (OperationCanceledException)
         {
@@ -1150,7 +1178,8 @@ public sealed class NotificationMonitorService : IDisposable
     {
         if (session != _session) return;
         TimeSpan now = Stopwatch.GetElapsedTime(0);
-        if (!session.RecentCodes.TryClaim(candidate.Code, now, out long claimId))
+        TimeSpan? dedupeWindow = candidate.BypassUnlockGate ? OutlookDedupeWindow : null;
+        if (!session.RecentCodes.TryClaim(candidate.Code, now, out long claimId, dedupeWindow))
             return;
 
         bool copied = await CopyCodeAsync(candidate, showPopup, session.Token, eventAt, trigger);
