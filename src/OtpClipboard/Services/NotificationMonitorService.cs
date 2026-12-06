@@ -20,6 +20,7 @@ public sealed class NotificationMonitorService : IDisposable
     internal static readonly TimeSpan UiaPollFastInterval = TimeSpan.FromMilliseconds(1000);
     internal static readonly TimeSpan UiaPollBackoffInterval = PhoneLinkNotificationReader.ReattachInterval;
     internal static readonly TimeSpan UiaPollErrorBackoffThreshold = TimeSpan.FromSeconds(5);
+    internal static readonly TimeSpan OutlookToastDebounceDelay = TimeSpan.FromMilliseconds(150);
     public static readonly TimeSpan BridgeDedupeWindow = TimeSpan.FromSeconds(60);
 
     private readonly UserNotificationListener _listener = UserNotificationListener.Current;
@@ -33,14 +34,20 @@ public sealed class NotificationMonitorService : IDisposable
     private readonly object _fallbackGate = new();
     private readonly SemaphoreSlim _phoneLinkReader = new(1, 1);
     private readonly PhoneLinkNotificationReader _phoneLinkUia = new();
+    private readonly SemaphoreSlim _outlookReadGate = new(1, 1);
+    private readonly ILocalOutlookReader _outlookReader;
+    private readonly bool _ownsOutlookReader;
     private RecentCodeDeduplicator _recentCodes = new();
     private LocalBridgePipeServer? _localBridgeServer;
     private FileSystemWatcher? _wpnWatcher;
     private Timer? _fallbackTimer;
     private Timer? _uiaDebounceTimer;
     private Timer? _uiaPollTimer;
+    private Timer? _outlookPollTimer;
+    private Timer? _outlookToastTimer;
     private long _fallbackEventAt;
     private long _uiaEventAt;
+    private long _outlookToastEventAt;
     private long _pollFailureStartedAt;
     private volatile MonitoringSession? _session;
     private bool _manualScanRunning;
@@ -55,20 +62,24 @@ public sealed class NotificationMonitorService : IDisposable
     {
         internal readonly DateTimeOffset StartedAt = DateTimeOffset.Now;
         internal readonly PhoneLinkCardHistory Cards;
+        internal readonly OutlookEmailHistory OutlookEmails;
         internal readonly RecentCodeDeduplicator RecentCodes;
         internal readonly Queue<(UserNotification Notification, long EventAt)> Pending = new();
         internal readonly CancellationTokenSource Stop = new();
         internal readonly CancellationToken Token;
         internal bool Processing;
         internal bool Scanning;
+        internal bool ScanningOutlook;
         internal long RescanPhoneLinkAt;
         internal long RescanToastsAt;
+        internal long RescanOutlookAt;
         internal string RescanTrigger = "UIA-WPN";
         internal int RescanMaxCards = PhoneLinkNotificationReader.DefaultMaxCards;
 
         internal MonitoringSession(RecentCodeDeduplicator recentCodes)
         {
             Cards = new(StartedAt);
+            OutlookEmails = new(StartedAt);
             RecentCodes = recentCodes;
             Token = Stop.Token;
         }
@@ -78,12 +89,23 @@ public sealed class NotificationMonitorService : IDisposable
         SynchronizationContext uiContext,
         ClipboardService clipboard,
         string? localBridgePipeName = null)
+        : this(uiContext, clipboard, localBridgePipeName, outlookReader: null)
+    {
+    }
+
+    internal NotificationMonitorService(
+        SynchronizationContext uiContext,
+        ClipboardService clipboard,
+        string? localBridgePipeName,
+        ILocalOutlookReader? outlookReader)
     {
         _uiContext = uiContext ?? throw new ArgumentNullException(nameof(uiContext));
         _clipboard = clipboard ?? throw new ArgumentNullException(nameof(clipboard));
         _localBridgePipeName = string.IsNullOrWhiteSpace(localBridgePipeName)
             ? LocalBridgeProtocol.DefaultPipeName
             : localBridgePipeName.Trim();
+        _ownsOutlookReader = outlookReader is null;
+        _outlookReader = outlookReader ?? new ClassicOutlookReader();
         _clipboard.AutoClearElapsed += OnClipboardAutoClearElapsed;
     }
 
@@ -105,6 +127,7 @@ public sealed class NotificationMonitorService : IDisposable
     public string? LastCopyTrigger { get; private set; }
     public string? LastPopupOutcome { get; private set; }
     private string _lastSource = "Windows";
+    private bool _lastBypassUnlockGate;
 
     public AppPreferences Preferences { get; private set; } = new();
     public bool IsMonitoring => _session is not null;
@@ -205,7 +228,7 @@ public sealed class NotificationMonitorService : IDisposable
             {
                 StartMonitoring();
                 LastStatusText = Preferences.PhoneLinkOnly
-                    ? "Listening (Phone Bridges)"
+                    ? (Preferences.WatchLocalOutlook ? "Listening (Phone Bridges + Outlook)" : "Listening (Phone Bridges)")
                     : "Listening (All Apps)";
             }
             else
@@ -321,6 +344,25 @@ public sealed class NotificationMonitorService : IDisposable
         Preferences.RequireUnlock = value;
         await SavePreferencesQuietlyAsync();
         RaiseStateChanged();
+    }
+
+    public async Task SetWatchLocalOutlookAsync(bool value)
+    {
+        Preferences.WatchLocalOutlook = value;
+        var session = _session;
+        if (session is not null)
+        {
+            if (value)
+            {
+                StartOutlookMonitoring(session);
+            }
+            else
+            {
+                StopOutlookMonitoring();
+            }
+        }
+        await SavePreferencesQuietlyAsync();
+        RefreshAccess();
     }
 
     public Task<bool> CommitUnlockedCodeAsync(string code, string source, CancellationToken cancellation = default)
@@ -455,6 +497,19 @@ public sealed class NotificationMonitorService : IDisposable
                 unavailable = true;
             }
 
+            if (Preferences.WatchLocalOutlook)
+            {
+                DateTimeOffset now = DateTimeOffset.Now;
+                var outlookRead = await ReadOutlookAsync(
+                    now - OutlookEmailHistory.DefaultManualScanMaxAge,
+                    ClassicOutlookReader.DefaultMaxItemsPerInbox,
+                    _shutdown.Token);
+                if (_disposed) return;
+                newest = NotificationCode.Newest(
+                    newest,
+                    OutlookEmailHistory.NewestVisible(outlookRead.Messages, now));
+            }
+
             if (_disposed || AccessStatus != UserNotificationListenerAccessStatus.Allowed) return;
             if (newest is null)
                 LastStatusText = unavailable ? "Scan incomplete. Try again." : "No verification code found";
@@ -471,7 +526,11 @@ public sealed class NotificationMonitorService : IDisposable
         if (_sessionLocked || string.IsNullOrEmpty(LastCopiedCode)) return false;
 
         string code = LastCopiedCode;
-        return await CopyCodeAsync(new NotificationCode(code, null, _lastSource), true, _shutdown.Token, trigger: "Manual");
+        return await CopyCodeAsync(
+            new NotificationCode(code, null, _lastSource, _lastBypassUnlockGate),
+            showPopup: true,
+            _shutdown.Token,
+            trigger: "Manual");
     }
 
     private void StartMonitoring()
@@ -488,6 +547,8 @@ public sealed class NotificationMonitorService : IDisposable
         StartWpnWatcher(session);
         StartUiaWatcher(session);
         StartUiaPollTimer(session);
+        if (Preferences.WatchLocalOutlook)
+            StartOutlookMonitoring(session);
         BackgroundWork.Run("Seed Phone Link cards", () => ScanAsync(session, seedOnly: true, trigger: "UIA-Seed"));
     }
 
@@ -496,6 +557,7 @@ public sealed class NotificationMonitorService : IDisposable
         var session = _session;
         if (session is null) return;
         _session = null;
+        StopOutlookMonitoring();
         StopUiaPollTimer();
         StopUiaWatcher();
         StopWpnWatcher();
@@ -875,9 +937,16 @@ public sealed class NotificationMonitorService : IDisposable
             {
                 try
                 {
-                    var candidate = ReadCode(next.Notification);
+                    var candidate = ReadCode(next.Notification, out bool isLocalOutlook);
                     if (candidate is not null)
+                    {
                         await TryCopyAutomaticCodeAsync(session, candidate, DateTimeOffset.Now - next.Notification.CreationTime < TimeSpan.FromMinutes(2), next.EventAt, "Toast");
+                    }
+                    else if (isLocalOutlook && Preferences.WatchLocalOutlook)
+                    {
+                        // Outlook toasts truncate long email bodies; read the full message via local COM.
+                        ScheduleOutlookToastScan(session, next.EventAt);
+                    }
                 }
                 catch (OperationCanceledException) when (session.Token.IsCancellationRequested) { return; }
                 catch (Exception ex) { BackgroundWork.Report("Process notification", ex); }
@@ -886,18 +955,195 @@ public sealed class NotificationMonitorService : IDisposable
         finally { session.Processing = false; }
     }
 
-    private NotificationCode? ReadCode(UserNotification notification)
+    private NotificationCode? ReadCode(UserNotification notification) =>
+        ReadCode(notification, out _);
+
+    private NotificationCode? ReadCode(UserNotification notification, out bool isLocalOutlook)
     {
         string appId = notification.AppInfo?.AppUserModelId ?? string.Empty;
         string family = notification.AppInfo?.PackageFamilyName ?? string.Empty;
 
         string? bridge = NotificationSource.MatchPhoneBridge(family, appId);
-        if (Preferences.PhoneLinkOnly && bridge is null)
+        isLocalOutlook = bridge is null && NotificationSource.IsLocalOutlook(family, appId);
+        if (Preferences.PhoneLinkOnly && bridge is null && !(isLocalOutlook && Preferences.WatchLocalOutlook))
             return null;
 
         string body = ReadText(notification);
         string? code = OtpParser.Extract(body);
-        return code is null ? null : new NotificationCode(code, notification.CreationTime, bridge ?? "Windows");
+        if (code is null)
+            return null;
+
+        bool bypassUnlock = isLocalOutlook && Preferences.WatchLocalOutlook;
+        string source = bridge ?? (isLocalOutlook ? NotificationSource.OutlookDisplayName : "Windows");
+        return new NotificationCode(code, notification.CreationTime, source, bypassUnlockGate: bypassUnlock);
+    }
+
+    private void StartOutlookMonitoring(MonitoringSession session)
+    {
+        lock (_fallbackGate)
+        {
+            if (_disposed || session != _session) return;
+            _outlookPollTimer?.Dispose();
+            _outlookToastTimer?.Dispose();
+            _outlookToastEventAt = 0;
+
+            _outlookToastTimer = new Timer(_ =>
+            {
+                long eventAt;
+                lock (_fallbackGate)
+                {
+                    if (session != _session || _disposed) return;
+                    eventAt = _outlookToastEventAt;
+                    _outlookToastEventAt = 0;
+                }
+                _uiContext.Post(_ => BackgroundWork.Run("Outlook COM toast scan",
+                    () => ScanOutlookAsync(session, eventAt, "Outlook-Toast")), null);
+            });
+
+            _outlookPollTimer = new Timer(_ =>
+            {
+                if (session != _session || _disposed || !Preferences.WatchLocalOutlook) return;
+                long pollAt = Stopwatch.GetTimestamp();
+                _uiContext.Post(_ => BackgroundWork.Run("Outlook COM poll",
+                    () => PollOutlookOnceAsync(session, pollAt)), null);
+            }, null, ClassicOutlookReader.FastPollInterval, Timeout.InfiniteTimeSpan);
+        }
+
+        BackgroundWork.Run("Seed Outlook inbox", () => ScanOutlookAsync(session, Stopwatch.GetTimestamp(), "Outlook-Seed"));
+    }
+
+    private void StopOutlookMonitoring()
+    {
+        lock (_fallbackGate)
+        {
+            _outlookToastEventAt = 0;
+            if (_outlookPollTimer is not null)
+            {
+                try { _outlookPollTimer.Dispose(); } catch { }
+                _outlookPollTimer = null;
+            }
+            if (_outlookToastTimer is not null)
+            {
+                try { _outlookToastTimer.Dispose(); } catch { }
+                _outlookToastTimer = null;
+            }
+        }
+    }
+
+    private void ScheduleOutlookToastScan(MonitoringSession session, long eventAt)
+    {
+        lock (_fallbackGate)
+        {
+            if (session != _session || _disposed || !Preferences.WatchLocalOutlook) return;
+            if (_outlookToastEventAt == 0) _outlookToastEventAt = eventAt;
+            _outlookToastTimer?.Change(OutlookToastDebounceDelay, Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    private void ScheduleNextOutlookPoll(MonitoringSession session, bool outlookAvailable)
+    {
+        lock (_fallbackGate)
+        {
+            if (session != _session || _disposed || _outlookPollTimer is null || !Preferences.WatchLocalOutlook)
+                return;
+            TimeSpan delay = outlookAvailable
+                ? ClassicOutlookReader.FastPollInterval
+                : ClassicOutlookReader.BackoffPollInterval;
+            try { _outlookPollTimer.Change(delay, Timeout.InfiniteTimeSpan); } catch { }
+        }
+    }
+
+    private async Task PollOutlookOnceAsync(MonitoringSession session, long pollAt)
+    {
+        if (session != _session || _disposed || !Preferences.WatchLocalOutlook) return;
+        bool available = await ScanOutlookAsync(session, pollAt, "Outlook-COM");
+        ScheduleNextOutlookPoll(session, available);
+    }
+
+    private async Task<bool> ScanOutlookAsync(MonitoringSession session, long eventAt, string trigger)
+    {
+        if (session != _session || _disposed || !Preferences.WatchLocalOutlook)
+            return false;
+
+        if (session.ScanningOutlook)
+        {
+            if (session.RescanOutlookAt == 0) session.RescanOutlookAt = eventAt;
+            return true;
+        }
+
+        session.ScanningOutlook = true;
+        bool lastAvailable = false;
+        try
+        {
+            long currentAt = eventAt;
+            string currentTrigger = trigger;
+            do
+            {
+                session.RescanOutlookAt = 0;
+                if (session != _session || _disposed || !Preferences.WatchLocalOutlook)
+                    return false;
+
+                DateTimeOffset minReceivedAt = session.StartedAt - OutlookEmailHistory.ClockSkewTolerance;
+                var read = await ReadOutlookAsync(minReceivedAt, ClassicOutlookReader.DefaultMaxItemsPerInbox, session.Token);
+                lastAvailable = read.Messages is not null;
+                if (session != _session || _disposed || !Preferences.WatchLocalOutlook)
+                    return false;
+
+                var candidate = session.OutlookEmails.Observe(read.Messages);
+                if (candidate is not null)
+                    await TryCopyAutomaticCodeAsync(session, candidate, showPopup: true, currentAt, currentTrigger);
+
+                currentAt = session.RescanOutlookAt;
+                currentTrigger = "Outlook-Toast";
+            } while (session == _session && currentAt != 0);
+        }
+        finally
+        {
+            session.ScanningOutlook = false;
+        }
+
+        return lastAvailable;
+    }
+
+    private async Task<OutlookReadResult> ReadOutlookAsync(
+        DateTimeOffset minReceivedAt,
+        int maxItemsPerInbox,
+        CancellationToken token)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            await _outlookReadGate.WaitAsync(deadline.Token);
+            try
+            {
+                return await _outlookReader.ReadRecentInboxAsync(minReceivedAt, maxItemsPerInbox, deadline.Token)
+                    .WaitAsync(deadline.Token);
+            }
+            finally
+            {
+                _outlookReadGate.Release();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            return new OutlookReadResult(null, OutlookRunning: true);
+        }
+        catch (Exception ex)
+        {
+            BackgroundWork.Report("Read Outlook inbox", ex);
+            return new OutlookReadResult(null, OutlookRunning: false);
+        }
+    }
+
+    internal Task<bool> CopyCandidateForTestAsync(
+        NotificationCode candidate,
+        bool showPopup = true,
+        string trigger = "Test",
+        CancellationToken cancellation = default)
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token, cancellation);
+        return CopyCodeAsync(candidate, showPopup, linked.Token, trigger: trigger);
     }
 
     private async Task TryCopyAutomaticCodeAsync(MonitoringSession session, NotificationCode candidate, bool showPopup, long eventAt, string trigger)
@@ -943,7 +1189,8 @@ public sealed class NotificationMonitorService : IDisposable
         bool bypassUnlockGate)
     {
         if (_disposed || _sessionLocked || token.IsCancellationRequested) return false;
-        if (Preferences.RequireUnlock && !bypassUnlockGate)
+        bool skipUnlock = bypassUnlockGate || candidate.BypassUnlockGate;
+        if (Preferences.RequireUnlock && !skipUnlock)
         {
             if (eventAt != 0) LastEventToClipboard = Stopwatch.GetElapsedTime(eventAt, Stopwatch.GetTimestamp());
             LastCopyTrigger = trigger;
@@ -959,6 +1206,7 @@ public sealed class NotificationMonitorService : IDisposable
             LastCopyTrigger = trigger;
             LastCopiedCode = candidate.Code;
             _lastSource = candidate.Source;
+            _lastBypassUnlockGate = candidate.BypassUnlockGate;
             if (Preferences.ShowPopup && showPopup)
             {
                 RaiseCodeCopied(candidate.Code, candidate.Source);
@@ -1074,6 +1322,7 @@ public sealed class NotificationMonitorService : IDisposable
         }
         StopMonitoring();
         _phoneLinkUia.Dispose();
+        if (_ownsOutlookReader) _outlookReader.Dispose();
         try { _shutdown.Cancel(); } catch { }
         _shutdown.Dispose();
     }

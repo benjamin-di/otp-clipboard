@@ -88,6 +88,12 @@ public static class OtpParser
         IgnoreCaseOptions,
         MatchTimeout);
 
+    // Non-OTP compound phrases ending in bare "code" (e.g. "ZIP code", "postal code", "promo code", "error code").
+    private static readonly Regex NonOtpCodeWordPrefixRegex = new(
+        @"(?<![A-Za-z])(?:zip|postal|post|area|country|promo(?:tional)?|coupon|discount|voucher|referral|error|status|exit|http|swift|sort|branch|routing|airport|dress|source|colou?r|bar|qr|product|item|stock|sku|tax|mcc|currency|iban|bic)\s+$",
+        IgnoreCaseOptions,
+        MatchTimeout);
+
     // Sentence boundary check for keyword-to-candidate distance.
     private static readonly Regex HardSentenceBreakRegex = new(
         @"[.!?。！？]\s+",
@@ -130,6 +136,7 @@ public static class OtpParser
                 // 2. Prefer a valid candidate shortly AFTER a keyword.
                 foreach (Match kw in keywordMatches)
                 {
+                    if (IsNonOtpCodeKeyword(body, kw)) continue;
                     int kwEnd = kw.Index + kw.Length;
                     foreach (Match cand in candidates)
                     {
@@ -150,6 +157,7 @@ public static class OtpParser
                 // 3. Fallback: valid candidate shortly BEFORE a keyword (e.g. "123456 is your verification code").
                 foreach (Match kw in keywordMatches)
                 {
+                    if (IsNonOtpCodeKeyword(body, kw)) continue;
                     int kwStart = kw.Index;
                     Match? bestBefore = null;
                     foreach (Match cand in candidates)
@@ -196,6 +204,43 @@ public static class OtpParser
         {
             return null;
         }
+    }
+
+    /// <summary>
+    /// Extracts a verification code from an email's subject and plain-text body.
+    /// Checks the subject first, then falls back to subject + body truncated to <see cref="MaxInputLength"/>
+    /// so long legal footers or signatures do not prevent extraction.
+    /// </summary>
+    public static string? ExtractFromEmail(string? subject, string? body)
+    {
+        if (!string.IsNullOrWhiteSpace(subject))
+        {
+            string? fromSubject = Extract(subject.Length > MaxInputLength ? subject[..MaxInputLength] : subject);
+            if (fromSubject is not null)
+                return fromSubject;
+        }
+
+        if (string.IsNullOrWhiteSpace(body))
+            return null;
+
+        string combined = string.IsNullOrWhiteSpace(subject)
+            ? body
+            : string.Concat(subject.Trim(), "\n", body);
+
+        if (combined.Length > MaxInputLength)
+            combined = combined[..MaxInputLength];
+
+        return Extract(combined);
+    }
+
+    private static bool IsNonOtpCodeKeyword(string body, Match keyword)
+    {
+        if (!keyword.Value.Equals("code", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        int prefixStart = Math.Max(0, keyword.Index - 24);
+        string prefix = body.Substring(prefixStart, keyword.Index - prefixStart);
+        return NonOtpCodeWordPrefixRegex.IsMatch(prefix);
     }
 
     private static bool TryNormalizeValidCandidate(

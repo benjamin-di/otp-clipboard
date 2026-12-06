@@ -26,7 +26,7 @@ public class PreferenceStorageTests
     }
 
     [Fact]
-    public async Task OnlyFiveBooleanPreferencesReachDiskAndRoundTrip()
+    public async Task OnlySixBooleanPreferencesReachDiskAndRoundTrip()
     {
         var dir = Directory.CreateTempSubdirectory();
         try
@@ -39,18 +39,20 @@ public class PreferenceStorageTests
                 AutoClearClipboard = false,
                 AllowLocalBridgePipe = true,
                 RequireUnlock = true,
+                WatchLocalOutlook = false,
             };
             await preferences.SaveAsync(path);
             Assert.Equal(path, Assert.Single(Directory.GetFiles(dir.FullName)));
 
             string[] lines = (await File.ReadAllTextAsync(path))
                 .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-            Assert.Equal(5, lines.Length);
+            Assert.Equal(6, lines.Length);
             Assert.Contains("PhoneLinkOnly=true", lines);
             Assert.Contains("ShowPopup=false", lines);
             Assert.Contains("AutoClearClipboard=false", lines);
             Assert.Contains("AllowLocalBridgePipe=true", lines);
             Assert.Contains("RequireUnlock=true", lines);
+            Assert.Contains("WatchLocalOutlook=false", lines);
 
             var reloaded = await AppPreferences.LoadAsync(path);
             Assert.True(reloaded.PhoneLinkOnly);
@@ -58,19 +60,22 @@ public class PreferenceStorageTests
             Assert.False(reloaded.AutoClearClipboard);
             Assert.True(reloaded.AllowLocalBridgePipe);
             Assert.True(reloaded.RequireUnlock);
+            Assert.False(reloaded.WatchLocalOutlook);
         }
         finally { dir.Delete(recursive: true); }
     }
 
     [Fact]
-    public void AllowLocalBridgePipeAndRequireUnlockDefaultToFalse()
+    public void AllowLocalBridgePipeAndRequireUnlockDefaultToFalseAndOutlookDefaultsToTrue()
     {
         var defaults = new AppPreferences();
         Assert.False(defaults.AllowLocalBridgePipe);
         Assert.False(defaults.RequireUnlock);
+        Assert.True(defaults.WatchLocalOutlook);
         string formatted = AppPreferences.FormatKeyValue(defaults);
         Assert.Contains("AllowLocalBridgePipe=false", formatted);
         Assert.Contains("RequireUnlock=false", formatted);
+        Assert.Contains("WatchLocalOutlook=true", formatted);
     }
 
     [Fact]

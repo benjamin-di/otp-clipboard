@@ -2,11 +2,16 @@ using System.Globalization;
 
 namespace OtpClipboard.Core;
 
-public sealed class NotificationCode(string code, DateTimeOffset? receivedAt, string source = "Phone Link")
+public sealed class NotificationCode(
+    string code,
+    DateTimeOffset? receivedAt,
+    string source = "Phone Link",
+    bool bypassUnlockGate = false)
 {
     public string Source { get; } = source;
     public string Code { get; } = code;
     public DateTimeOffset? ReceivedAt { get; } = receivedAt;
+    public bool BypassUnlockGate { get; } = bypassUnlockGate;
 
     // Phone Link exposes a single accessible label: source/title, body, local timestamp.
     // Realized rows are in display order (newest first within each group).

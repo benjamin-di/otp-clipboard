@@ -62,6 +62,31 @@ public sealed class NotificationSourceTests
         Assert.False(NotificationSource.IsPhoneBridge(packageFamily, appUserModelId));
     }
 
+    [Theory]
+    [InlineData(null, "Microsoft.Office.OUTLOOK.EXE.15")]
+    [InlineData("", "Microsoft.Office.OUTLOOK.EXE.16")]
+    [InlineData(null, "microsoft.office.outlook.exe.15")]
+    [InlineData("Microsoft.OutlookForWindows_8wekyb3d8bbwe", null)]
+    [InlineData("Microsoft.OutlookForWindows_8wekyb3d8bbwe", "Microsoft.OutlookForWindows_8wekyb3d8bbwe!Microsoft.OutlookforWindows")]
+    [InlineData(null, "Microsoft.OutlookForWindows_8wekyb3d8bbwe!Microsoft.OutlookforWindows")]
+    public void IsLocalOutlook_RecognizesClassicAndNewOutlook(string? packageFamily, string? appUserModelId)
+    {
+        Assert.True(NotificationSource.IsLocalOutlook(packageFamily, appUserModelId));
+        Assert.False(NotificationSource.IsPhoneBridge(packageFamily, appUserModelId));
+    }
+
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData("", "")]
+    [InlineData("Microsoft.YourPhone_8wekyb3d8bbwe", "Microsoft.YourPhone_8wekyb3d8bbwe!YourPhoneNotifications_com.microsoft.Office.Outlook")]
+    [InlineData("Microsoft.OutlookForWindows_", null)]
+    [InlineData(null, "Microsoft.OutlookForWindows_!App")]
+    [InlineData("com.slack.app", "com.slack.app")]
+    public void IsLocalOutlook_RejectsPhoneMirroredAndOtherApps(string? packageFamily, string? appUserModelId)
+    {
+        Assert.False(NotificationSource.IsLocalOutlook(packageFamily, appUserModelId));
+    }
+
     [Fact]
     public void Describe_FormatsOriginCleanly()
     {

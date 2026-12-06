@@ -105,6 +105,13 @@ public sealed class OtpParserTests
     [InlineData("Instant transfer of 1250 completed.")]
     [InlineData("Shipping update: parcel 482910 arrived at hub.")]
     [InlineData("Barcode 482910 scanned at warehouse.")]
+    // Non-OTP compound "* code" phrases common in emails
+    [InlineData("Billing address: San Francisco, CA, ZIP code 94105.")]
+    [InlineData("Please confirm your postal code: 10001 for delivery.")]
+    [InlineData("Save 20% today with promo code 2026 at checkout!")]
+    [InlineData("Your request failed with error code 5000. Contact support.")]
+    [InlineData("HTTP status code: 4040 returned by upstream.")]
+    [InlineData("Wire details: sort code 123456, branch code 0123.")]
     // Ordinary chat messages
     [InlineData("Hey, are we still meeting at 1930 tonight?")]
     [InlineData("Room 4821 on the 4th floor, see you there!")]
@@ -122,6 +129,18 @@ public sealed class OtpParserTests
     {
         string longBody = new string('a', OtpParser.MaxInputLength) + " verification code: 123456";
         Assert.Null(OtpParser.Extract(longBody));
+    }
+
+    [Fact]
+    public void ExtractFromEmail_ReadsSubjectFirstAndTruncatesLongFooters()
+    {
+        Assert.Equal(
+            "482910",
+            OtpParser.ExtractFromEmail("Your verification code is 482910", "Ignoring body with promo code 9999."));
+
+        string longFooter = new string(' ', OtpParser.MaxInputLength + 2048);
+        string body = "Hi there,\n\nEnter the following security code to sign in:\n\n739204\n\nThis code expires in 10 minutes.\n" + longFooter;
+        Assert.Equal("739204", OtpParser.ExtractFromEmail("Sign-in request", body));
     }
 
     [Fact]

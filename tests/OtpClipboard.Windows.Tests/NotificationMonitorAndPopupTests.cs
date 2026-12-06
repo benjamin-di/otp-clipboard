@@ -29,11 +29,12 @@ public class NotificationMonitorAndPopupTests
                 using var clipboard = new ClipboardService(dispatcher);
                 using var monitor = new NotificationMonitorService(dispatcher, clipboard);
                 var actions = new TrayMenuActions(
-                    GetState: () => new TrayMenuState("Test", null, false, true, false, true, true, false, false, false, false),
+                    GetState: () => new TrayMenuState("Test", null, false, true, true, false, true, true, false, false, false, false),
                     RecopyLast: () => { },
                     GrantNotificationAccess: () => { },
                     ScanNow: () => { },
                     TogglePhoneLinkOnly: () => { },
+                    ToggleWatchLocalOutlook: () => { },
                     ToggleAllowLocalBridgePipe: () => { },
                     ToggleShowPopup: () => { },
                     ToggleAutoClearClipboard: () => { },
@@ -100,11 +101,12 @@ public class NotificationMonitorAndPopupTests
             {
                 using var hostWindow = new DesktopHostWindow();
                 var actions = new TrayMenuActions(
-                    GetState: () => new TrayMenuState("Test", null, false, true, false, true, true, false, false, false, false),
+                    GetState: () => new TrayMenuState("Test", null, false, true, true, false, true, true, false, false, false, false),
                     RecopyLast: () => { },
                     GrantNotificationAccess: () => { },
                     ScanNow: () => { },
                     TogglePhoneLinkOnly: () => { },
+                    ToggleWatchLocalOutlook: () => { },
                     ToggleAllowLocalBridgePipe: () => { },
                     ToggleShowPopup: () => { },
                     ToggleAutoClearClipboard: () => { },
@@ -332,11 +334,12 @@ public class NotificationMonitorAndPopupTests
                 monitor.Preferences.RequireUnlock = true;
 
                 var actions = new TrayMenuActions(
-                    GetState: () => new TrayMenuState("Test", null, false, true, false, false, true, true, false, false, false),
+                    GetState: () => new TrayMenuState("Test", null, false, true, true, false, false, true, true, false, false, false),
                     RecopyLast: () => { },
                     GrantNotificationAccess: () => { },
                     ScanNow: () => { },
                     TogglePhoneLinkOnly: () => { },
+                    ToggleWatchLocalOutlook: () => { },
                     ToggleAllowLocalBridgePipe: () => { },
                     ToggleShowPopup: () => { },
                     ToggleAutoClearClipboard: () => { },
@@ -423,5 +426,79 @@ public class NotificationMonitorAndPopupTests
         Assert.True(staThread.Join(TimeSpan.FromSeconds(15)), "STA thread timed out.");
         if (failure is not null)
             throw failure;
+    }
+
+    [Fact]
+    public void LocalOutlookCandidateBypassesRequireUnlockAndCopiesDirectly()
+    {
+        Exception? failure = null;
+
+        var staThread = new Thread(() =>
+        {
+            try
+            {
+                using var dispatcher = new BackgroundDispatcher();
+                SynchronizationContext.SetSynchronizationContext(dispatcher);
+                using var clipboard = new ClipboardService(dispatcher);
+                using var monitor = new NotificationMonitorService(dispatcher, clipboard);
+                monitor.Preferences.ShowPopup = true;
+                monitor.Preferences.RequireUnlock = true;
+
+                string? unlockedCode = null;
+                string? unlockedSource = null;
+                bool lockedRaised = false;
+                monitor.CodeCopied += (code, source) =>
+                {
+                    unlockedCode = code;
+                    unlockedSource = source;
+                };
+                monitor.LockedCodeReceived += (_, _) => lockedRaised = true;
+
+                var outlookCandidate = new Core.NotificationCode(
+                    "849201",
+                    DateTimeOffset.Now,
+                    Core.NotificationSource.OutlookDisplayName,
+                    bypassUnlockGate: true);
+
+                Task<bool> copyTask = Task.Run(() => monitor.CopyCandidateForTestAsync(outlookCandidate, showPopup: true, trigger: "Outlook-COM"));
+                var deadline = DateTime.UtcNow.AddSeconds(5);
+                while (!copyTask.IsCompleted && DateTime.UtcNow < deadline)
+                {
+                    dispatcher.Drain();
+                    while (NativeMethods.PeekMessage(out var msg, IntPtr.Zero, 0, 0, NativeMethods.PM_REMOVE))
+                    {
+                        NativeMethods.TranslateMessage(ref msg);
+                        NativeMethods.DispatchMessage(ref msg);
+                    }
+                    Thread.Sleep(10);
+                }
+                dispatcher.Drain();
+
+                Assert.True(copyTask.IsCompleted, "Outlook direct-copy test timed out.");
+                Assert.True(copyTask.GetAwaiter().GetResult());
+                Assert.False(lockedRaised);
+                Assert.Equal("849201", monitor.LastCopiedCode);
+                Assert.Equal("849201", unlockedCode);
+                Assert.Equal("Outlook", unlockedSource);
+            }
+            catch (Exception ex)
+            {
+                failure = ex;
+            }
+        });
+
+        staThread.SetApartmentState(ApartmentState.STA);
+        staThread.Start();
+        Assert.True(staThread.Join(TimeSpan.FromSeconds(15)), "STA thread timed out.");
+        if (failure is not null)
+            throw failure;
+    }
+
+    [Fact]
+    public async Task ClassicOutlookReaderDisposesCleanlyWithoutBackgroundCrash()
+    {
+        using var reader = new ClassicOutlookReader();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        _ = await reader.ReadRecentInboxAsync(DateTimeOffset.Now, 1, cts.Token);
     }
 }

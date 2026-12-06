@@ -6,8 +6,9 @@ Built with pure **.NET 8** (`net8.0-windows10.0.26100.0`) + WinRT + native Win32
 
 ## Features
 
-- **Dual Notification Capture**:
-  - **Windows Toast Listener (`UserNotificationListener`)**: Captures incoming toast notifications directly in memory from supported phone bridges (**Phone Link**, **Sefirah**, and **KDE Connect**) or all Windows apps.
+- **Dual Notification Capture + Local Outlook**:
+  - **Windows Toast Listener (`UserNotificationListener`)**: Captures incoming toast notifications directly in memory from supported phone bridges (**Phone Link**, **Sefirah**, and **KDE Connect**), local **Outlook**, or all Windows apps.
+  - **Local Outlook (Direct Copy)**: Captures OTPs from Outlook running on the same PC (Classic Outlook `OUTLOOK.EXE` toasts + full-body COM Inbox inspection for long emails, and New Outlook for Windows toasts). Because Outlook is already accessible on the unlocked PC, local Outlook OTPs copy directly to the clipboard even when **Require Unlock (Windows Hello)** is enabled for phone-forwarded codes.
   - **Low-Latency Cached Phone Link UIA**: Automatically captures badge-only iPhone SMS from Phone Link's notification feed (even when minimized) using cached UI Automation elements triggered on notification database updates, without opening conversations or scrolling.
 - **Multilingual OTP Extraction** (`OtpClipboard.Core`):
   - Supports English, German/Swiss TAN (`TAN`, `mTAN`, `photoTAN`, `Bestätigungscode`, `Sicherheitscode`, `Einmalpasswort`, `Prüfcode`, `Freigabecode`), Simplified & Traditional Chinese (`验证码`/`驗證碼`, `一次性密码`/`一次性密碼`, `安全码`/`安全碼`, `短訊碼`, etc.), and French/Spanish/Portuguese (`code de vérification`, `código`).

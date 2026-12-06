@@ -9,6 +9,17 @@ public static class NotificationSource
     public const string PhoneLinkDisplayName = "Phone Link";
     public const string SefirahDisplayName = "Sefirah";
     public const string KdeConnectDisplayName = "KDE Connect";
+    public const string OutlookDisplayName = "Outlook";
+
+    /// <summary>
+    /// AppUserModelId prefix of Classic Outlook (Win32 Office, e.g. Microsoft.Office.OUTLOOK.EXE.15).
+    /// </summary>
+    public const string ClassicOutlookAppUserModelIdPrefix = "Microsoft.Office.OUTLOOK.EXE";
+
+    /// <summary>
+    /// Package family prefix of New Outlook for Windows (e.g. Microsoft.OutlookForWindows_8wekyb3d8bbwe).
+    /// </summary>
+    public const string NewOutlookPackageFamilyPrefix = "Microsoft.OutlookForWindows_";
 
     /// <summary>
     /// Package family name of Microsoft Phone Link. Matched by package identity
@@ -90,6 +101,20 @@ public static class NotificationSource
     public static bool IsPhoneBridge(string? packageFamily, string? appUserModelId) =>
         MatchPhoneBridge(packageFamily, appUserModelId) is not null;
 
+    /// <summary>
+    /// Identifies toast notifications sent by Outlook running locally on this PC
+    /// (Classic Win32 Outlook or New Outlook for Windows). Does not match Phone Link
+    /// mirrored mobile Outlook notifications.
+    /// </summary>
+    public static bool IsLocalOutlook(string? packageFamily, string? appUserModelId)
+    {
+        if (IsPhoneBridge(packageFamily, appUserModelId))
+            return false;
+
+        return MatchesAumidPrefix(appUserModelId, ClassicOutlookAppUserModelIdPrefix) ||
+               MatchesPackageFamilyPrefix(packageFamily, appUserModelId, NewOutlookPackageFamilyPrefix);
+    }
+
     public static string Describe(string? appName, string? packageFamily)
     {
         string origin = !string.IsNullOrWhiteSpace(appName)
@@ -98,7 +123,8 @@ public static class NotificationSource
 
         if (!string.IsNullOrWhiteSpace(packageFamily) &&
             !packageFamily.Equals(origin, StringComparison.OrdinalIgnoreCase) &&
-            !IsPhoneBridge(packageFamily, null))
+            !IsPhoneBridge(packageFamily, null) &&
+            !IsLocalOutlook(packageFamily, null))
         {
             origin += $" ({packageFamily})";
         }
