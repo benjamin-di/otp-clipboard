@@ -15,9 +15,23 @@ from pathlib import Path
 
 U_URL = "11111111-1111-4111-8111-111111111101"
 U_TOK = "11111111-1111-4111-8111-111111111102"
+U_CLEAN = "11111111-1111-4111-8111-111111111105"
 U_MATCH = "11111111-1111-4111-8111-111111111103"
 U_FIRST = "11111111-1111-4111-8111-111111111104"
 G_IF = "22222222-2222-4222-8222-222222222201"
+
+# Strip currency amounts (prefix or suffix) before matching 4-8 digit OTPs so bank
+# transfer SMS like "Transferencia EUR 1250.00 - Codigo Autorizacao: 7104829" do not
+# match the amount ahead of the verification code.
+CURRENCY_STRIP_PATTERN = (
+    r"(?:(?:HK|US|SG|AU|CA|NZ|NT)\$|[$€£¥₹₩]|"
+    r"(?<![A-Za-z])(?:HKD|USD|EUR|CHF|GBP|CNY|RMB|JPY|SGD|AUD|CAD)(?![A-Za-z]))\s*[0-9][0-9.,]*|"
+    r"[0-9][0-9.,]*\s*(?:(?:HKD|USD|EUR|CHF|GBP|CNY|RMB|JPY|SGD|AUD|CAD)(?![A-Za-z])|[€£¥₹₩元])"
+)
+
+# Match standalone 4-8 ASCII digit OTPs while allowing adjacent CJK characters
+# (e.g. "验证码为849201") and rejecting dates, decimals, hex, and >8-digit numbers.
+CODE_MATCH_PATTERN = r"(?<![0-9A-Za-z_])(?<!\d[-/:.,])[0-9]{4,8}(?![0-9A-Za-z_])(?![-/:.,]\d)"
 
 
 def _token_string(prefix: str, attachment: dict[str, str]) -> dict[str, object]:
@@ -52,6 +66,7 @@ def _dict_text_item(key: str, value: object) -> dict[str, object]:
 def build_shortcut_plist() -> dict[str, object]:
     url_ref = {"OutputName": "Text", "OutputUUID": U_URL, "Type": "ActionOutput"}
     tok_ref = {"OutputName": "Text", "OutputUUID": U_TOK, "Type": "ActionOutput"}
+    clean_ref = {"OutputName": "Updated Text", "OutputUUID": U_CLEAN, "Type": "ActionOutput"}
     match_ref = {"OutputName": "Matches", "OutputUUID": U_MATCH, "Type": "ActionOutput"}
     first_ref = {"OutputName": "Item from List", "OutputUUID": U_FIRST, "Type": "ActionOutput"}
 
@@ -72,13 +87,25 @@ def build_shortcut_plist() -> dict[str, object]:
                 "WFTextActionText": "",
             },
         },
-        # 2: Extract 4-8 digit OTP from incoming Shortcut Input (SMS text)
+        # 2: Strip currency amounts from incoming Shortcut Input (SMS text)
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.text.replace",
+            "WFWorkflowActionParameters": {
+                "UUID": U_CLEAN,
+                "WFInput": _token_string("", {"Type": "ExtensionInput"}),
+                "WFReplaceTextCaseSensitive": False,
+                "WFReplaceTextFind": CURRENCY_STRIP_PATTERN,
+                "WFReplaceTextRegularExpression": True,
+                "WFReplaceTextReplace": " ",
+            },
+        },
+        # 3: Extract 4-8 digit OTP from cleaned SMS text
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.text.match",
             "WFWorkflowActionParameters": {
                 "UUID": U_MATCH,
-                "WFMatchTextPattern": r"\b[0-9]{4,8}\b",
-                "text": _token_string("", {"Type": "ExtensionInput"}),
+                "WFMatchTextPattern": CODE_MATCH_PATTERN,
+                "text": _token_string("", clean_ref),
             },
         },
         # 3: Take the first match

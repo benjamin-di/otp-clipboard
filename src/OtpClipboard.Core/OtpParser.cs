@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -19,14 +20,16 @@ public static class OtpParser
     private const RegexOptions BaseOptions = RegexOptions.Compiled | RegexOptions.CultureInvariant;
     private const RegexOptions IgnoreCaseOptions = BaseOptions | RegexOptions.IgnoreCase;
 
-    // Strong OTP keywords (unambiguous verification/auth phrases, German TANs, FR/ES/PT, CJK).
+    // Strong OTP keywords (matched against diacritic-folded text: EN, German TANs, FR/ES/PT, CJK).
     private const string StrongLatinKeywords =
         @"(?<![A-Za-z])(?:" +
         @"verification(?:\s+code)?|otp|one[-\s]?time(?:\s+(?:password|passcode|code))|" +
-        @"passcode|security\s+code|login\s+code|sign[-\s]?in\s+code|auth(?:entication)?\s+code|" +
+        @"passcode|security\s+code|login\s+code|sign[-\s]?in\s+code|auth(?:entication|ori[sz]ation)?\s+code|" +
         @"confirmation\s+code|access\s+code|activation\s+code|2fa|mfa|" +
-        @"phototan|pushtan|smstan|chiptan|mtan|tan|best[äa]tigungscode|sicherheitscode|einmalpasswort|verifizierungscode|pr[üu]fcode|freigabecode|" +
-        @"code\s+de\s+v[ée]rification|c[óo]digo(?:\s+de\s+(?:verificaci[óo]n|verifica[çc][ãa]o|seguridad|seguran[çc]a|acceso|acesso))?" +
+        @"phototan|pushtan|smstan|chiptan|mtan|tan|bestatigungscode|sicherheitscode|einmalpasswort|verifizierungscode|prufcode|freigabecode|" +
+        @"code\s+de\s+(?:verification|securite|confirmation)|" +
+        @"codigo(?:\s+(?:de\s+)?(?:verificacion|verificacao|autorizacion|autorizacao|confirmacion|confirmacao|validacion|validacao|seguridad|seguranca|acceso|acesso))?|" +
+        @"chave\s+(?:de\s+)?(?:autorizacao|confirmacao|seguranca)" +
         @")(?![A-Za-z])";
 
     // Weak standalone keywords tried only if no strong keyword yields a valid candidate.
@@ -73,7 +76,7 @@ public static class OtpParser
         @"(?:(?<![A-Za-z])(?:use\s+(?:[0-9]{3}[- \t\u00A0][0-9]{3}|[0-9]{4}[- \t\u00A0][0-9]{4}|[0-9]{4,8})\s+to|" +
         @"enter\s+(?:[0-9]{3}[- \t\u00A0][0-9]{3}|[0-9]{4}[- \t\u00A0][0-9]{4}|[0-9]{4,8})|" +
         @"don['’]?t\s+share|do\s+not\s+share|never\s+share|expires?\s+in|valid\s+for|is\s+your)(?![A-Za-z])|" +
-        @"请勿透露|請勿透露|切勿告知|请勿泄露|請勿洩露|nicht\s+weitergeben|g[üu]ltig\s+f[üu]r)",
+        @"请勿透露|請勿透露|切勿告知|请勿泄露|請勿洩露|nicht\s+weitergeben|gultig\s+fur)",
         IgnoreCaseOptions,
         MatchTimeout);
 
@@ -143,7 +146,7 @@ public static class OtpParser
 
         try
         {
-            string sanitized = MaskUrls(body);
+            string sanitized = FoldDiacritics(MaskUrls(body));
 
             // 1. Google G-123456 format (unmistakable when accompanied by Google / keyword / OTP phrasing).
             Match googleMatch = GoogleCodeRegex.Match(sanitized);
@@ -319,6 +322,29 @@ public static class OtpParser
 
     private static string MaskUrls(string input) =>
         UrlMaskRegex.Replace(input, static m => new string(' ', m.Length));
+
+    private static string FoldDiacritics(string input)
+    {
+        bool hasNonAscii = false;
+        foreach (char c in input)
+        {
+            if (c > 0x7F)
+            {
+                hasNonAscii = true;
+                break;
+            }
+        }
+        if (!hasNonAscii) return input;
+
+        string normalized = input.Normalize(NormalizationForm.FormD);
+        var sb = new StringBuilder(normalized.Length);
+        foreach (char c in normalized)
+        {
+            if (CharUnicodeInfo.GetUnicodeCategory(c) != UnicodeCategory.NonSpacingMark)
+                sb.Append(c);
+        }
+        return sb.ToString();
+    }
 
     private static bool IsStandaloneLine(string body, Match candidate)
     {

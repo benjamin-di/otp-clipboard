@@ -26,15 +26,17 @@ iOS blocks the first HTTP request to a new domain while the phone is locked. App
 Apple does not allow importing Automations, so attach the trigger once in Shortcuts:
 
 1. Open **Shortcuts → Automation → `+` → Message**.
-2. Set **Message Contains:** `code` (case-insensitive substring — matches *"verification code"*, *"security code"*, *"passcode"*, *"Bestätigungscode"*, etc.).
-3. Enable **Automation** / **Run Immediately** and turn **OFF** **Confirm Before Run** / **Notify When Run**.
+2. Set **Message Contains:** `cod` (case-insensitive substring — one trigger matches English *"verification code"* / *"security code"* / *"passcode"*, unaccented Portuguese/Spanish *"Codigo Autorizacao"*, German *"Bestätigungscode"* / *"Sicherheitscode"*, French *"code de vérification"*, and Italian *"codice"*).
+3. Enable **Automation** / **Run Immediately** and turn **OFF** **Confirm Before Run** / **Notify When Run**. Make sure no empty **Sender** filter is left attached (delete it with `⊖` if shown, otherwise iOS disables the automation).
 4. Add **`Run Shortcut`** → pick **`Forward-OTP`** → set **Input** to **`Message`** (tap `Message` → **`Content`** if shown) → save.
 
 ### Optional: Extra Keywords
-Multiple filters inside one Message automation are **AND**, not **OR**. If any bank sends SMS without the word `code`, create a second Message automation pointing to the same **`Forward-OTP`** shortcut for:
+Multiple filters inside one Message automation are **AND**, not **OR**. If any bank sends SMS without the substring `cod`, create a separate Message automation pointing to the same **`Forward-OTP`** shortcut for:
+- `cód` (accented Portuguese/Spanish *"Código de autorização"*, *"Código de verificação"*)
 - `OTP`
 - `password` (*"one-time password"*)
 - `PIN` or `TAN`
+- `碼` or `码` (Traditional / Simplified Chinese SMS)
 
 ## Regenerating & Re-Signing `Forward-OTP.shortcut`
 

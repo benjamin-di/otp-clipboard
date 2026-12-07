@@ -50,6 +50,13 @@ public sealed class OtpParserTests
     [InlineData("Votre code de vérification est 582910.", "582910")]
     [InlineData("Tu código de verificación es 491827.", "491827")]
     [InlineData("Seu código de segurança é 820194.", "820194")]
+    [InlineData("Banco - Consulta de Movimentos e Extratos - Codigo Autorizacao: 4829103", "4829103")]
+    [InlineData("Banco - Transferencia EUR 1250.00 - Codigo Autorizacao: 7104829", "7104829")]
+    [InlineData("Seu código de autorização para EUR 1500 é 820194.", "820194")]
+    [InlineData("Código de confirmação: 639184", "639184")]
+    [InlineData("Chave de autorização: 519283", "519283")]
+    [InlineData("Seu codigo de validacao e 904812.", "904812")]
+    [InlineData("Co\u0301digo de autorizac\u0327a\u0303o: 384920", "384920")]
     // Hyphenated & spaced 8-digit codes
     [InlineData("Your 2FA passcode is 1234-5678.", "12345678")]
     [InlineData("Your sign-in code is 1234 5678.", "12345678")]
