@@ -70,6 +70,7 @@ For forwarding SMS codes over HTTPS without Microsoft Phone Link or Bluetooth:
 - **Server:** Self-hosted ephemeral OIDC-backed SSE relay in [`relay/`](relay/README.md) (zero disk persistence for OTPs).
 - **Windows / macOS Listener:** `otp-relay-listen` (`src/OtpClipboard.RelayClient`) or [`scripts/otp-relay-listen.sh`](scripts/otp-relay-listen.sh), feeding `OtpClipboard` over the opt-in local named pipe (`Allow Local Bridge Pipe`).
 - **iPhone:** 1-tap signed Shortcut [`relay/ios/Forward-OTP.shortcut`](relay/ios/Forward-OTP.shortcut) — see [`relay/ios/README.md`](relay/ios/README.md).
+- **WhatsApp codes (iPhone):** WhatsApp shows business codes only on the primary phone, so use Phone Link notifications at the desk or the 2-tap [`relay/ios/Forward-Copied-OTP.shortcut`](relay/ios/Forward-Copied-OTP.shortcut) (Copy code → Back Tap) — see [`relay/ios/README.md`](relay/ios/README.md#whatsapp--other-copy-code-apps-forward-copied-otpshortcut).
 - **Android:** SmsForwarder webhook to `POST <relay>/api/otp`.
 
 ## Attribution & License

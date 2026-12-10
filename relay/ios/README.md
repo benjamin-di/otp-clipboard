@@ -38,12 +38,26 @@ Multiple filters inside one Message automation are **AND**, not **OR**. If any b
 - `PIN` or `TAN`
 - `碼` or `码` (Traditional / Simplified Chinese SMS)
 
-## Regenerating & Re-Signing `Forward-OTP.shortcut`
+## WhatsApp & Other "Copy code" Apps (`Forward-Copied-OTP.shortcut`)
 
-`Forward-OTP.shortcut` is generated from [`scripts/generate-ios-shortcut.py`](../../scripts/generate-ios-shortcut.py) with zero embedded secrets or private URLs:
+WhatsApp shows business verification codes (authentication templates) **only on the primary phone**; WhatsApp Web/Desktop, linked devices and WhatsApp-based servers receive a masked "view it on your primary device" placeholder instead. iOS also cannot run automations on WhatsApp messages. Two routes reach the desktop:
+
+- **At your desk (0 taps):** Microsoft Phone Link mirrors the iPhone's WhatsApp notification and OTP Clipboard copies the code from it. Needs Phone Link paired over Bluetooth, WhatsApp notifications allowed in Phone Link, and WhatsApp → Settings → Notifications → **Show Preview** on.
+- **Anywhere (2 taps):** tap WhatsApp's **Copy code** button, then run `Forward-Copied-OTP` (e.g. by Back Tap). It sends the clipboard to the relay only when it is exactly one 4–8 digit code (spaces/hyphens ignored), labelled `iPhone copy`, and shows *OTP sent* or *No code copied*.
+
+Setup:
+
+1. Download **[`Forward-Copied-OTP.shortcut`](https://raw.githubusercontent.com/benjamin-di/otp-clipboard/main/relay/ios/Forward-Copied-OTP.shortcut)** in Safari → **Set Up Shortcut** → enter the same **Relay API URL** and **write token** as `Forward-OTP` → **Add Shortcut**.
+2. Copy any 6-digit number, run the shortcut once from the Shortcuts app, and tap **Always Allow** for the relay host (and **Allow** if iOS asks to paste).
+3. Assign a trigger: **Settings → Accessibility → Touch → Back Tap → Double Tap → `Forward-Copied-OTP`** (or the Action button / a Control Center control).
+
+## Regenerating & Re-Signing the Shortcuts
+
+Both shortcuts are generated from [`scripts/generate-ios-shortcut.py`](../../scripts/generate-ios-shortcut.py) with zero embedded secrets or private URLs (`--variant copied` builds `Forward-Copied-OTP`; sign it the same way with its own file names):
 
 ```bash
 python3 scripts/generate-ios-shortcut.py -o /tmp/Forward-OTP.unsigned.shortcut
+python3 scripts/generate-ios-shortcut.py --variant copied -o /tmp/Forward-Copied-OTP.unsigned.shortcut
 ```
 
 Sign the binary plist into an Apple `AEA1` archive (required by iOS 15+):

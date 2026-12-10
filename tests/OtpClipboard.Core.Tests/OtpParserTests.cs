@@ -57,6 +57,10 @@ public sealed class OtpParserTests
     [InlineData("Chave de autorização: 519283", "519283")]
     [InlineData("Seu codigo de validacao e 904812.", "904812")]
     [InlineData("Co\u0301digo de autorizac\u0327a\u0303o: 384920", "384920")]
+    // WhatsApp authentication messages (as mirrored from the primary phone's notification)
+    [InlineData("*482913* is your verification code. For your security, do not share this code.", "482913")]
+    [InlineData("482913 is your verification code. For your security, do not share this code.\nThis code expires in 10 minutes.", "482913")]
+    [InlineData("482913 é o seu código de verificação. Para sua segurança, não o compartilhe.", "482913")]
     // Hyphenated & spaced 8-digit codes
     [InlineData("Your 2FA passcode is 1234-5678.", "12345678")]
     [InlineData("Your sign-in code is 1234 5678.", "12345678")]
@@ -134,6 +138,10 @@ public sealed class OtpParserTests
     [InlineData("Hey, are we still meeting at 1930 tonight?")]
     [InlineData("Room 4821 on the 4th floor, see you there!")]
     [InlineData("Just sent you 5000 for dinner, thanks!")]
+    // WhatsApp linked-device placeholder and chat messages mentioning short codes / PINs
+    [InlineData("You received a one-time passcode. For added security, you can only see it on your primary device for WhatsApp.")]
+    [InlineData("Hi team, delivery recipient code 236 please")]
+    [InlineData("Your incoming delivery requires the PIN code. May we know the pin code?")]
     // Empty / whitespace
     [InlineData("")]
     [InlineData("   ")]

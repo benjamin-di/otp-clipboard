@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""Generate an unsigned Apple Shortcuts (.shortcut) binary plist for forwarding SMS OTPs.
+"""Generate unsigned Apple Shortcuts (.shortcut) binary plists that forward OTPs to the relay.
+
+Two variants share the relay POST and Import Questions:
+
+- ``sms`` (``Forward-OTP``): run by a Message automation; extracts the first 4-8 digit
+  code from the SMS text after stripping currency amounts.
+- ``copied`` (``Forward-Copied-OTP``): run manually (e.g. Back Tap) after tapping an
+  app's "Copy code" button, such as WhatsApp authentication messages that only appear on
+  the primary phone; forwards the clipboard only if it is exactly one 4-8 digit code.
 
 Zero secrets are embedded: iOS Import Questions prompt the user for their Relay API URL
 and write token on import. Sign the output on macOS with:
@@ -19,6 +27,10 @@ U_CLEAN = "11111111-1111-4111-8111-111111111105"
 U_MATCH = "11111111-1111-4111-8111-111111111103"
 U_FIRST = "11111111-1111-4111-8111-111111111104"
 G_IF = "22222222-2222-4222-8222-222222222201"
+U_CLIP = "11111111-1111-4111-8111-111111111106"
+
+SMS_SOURCE = "iPhone"
+COPIED_SOURCE = "iPhone copy"
 
 # Strip currency amounts (prefix or suffix) before matching 4-8 digit OTPs so bank
 # transfer SMS like "Transferencia EUR 1250.00 - Codigo Autorizacao: 7104829" do not
@@ -32,6 +44,12 @@ CURRENCY_STRIP_PATTERN = (
 # Match standalone 4-8 ASCII digit OTPs while allowing adjacent CJK characters
 # (e.g. "验证码为849201") and rejecting dates, decimals, hex, and >8-digit numbers.
 CODE_MATCH_PATTERN = r"(?<![0-9A-Za-z_])(?<!\d[-/:.,])[0-9]{4,8}(?![0-9A-Za-z_])(?![-/:.,]\d)"
+
+# Copied-code variant: drop spaces/hyphens a "Copy code" button may include ("123 456",
+# "123-456"), then accept the clipboard only when it is exactly one 4-8 digit code, so
+# copied text, URLs, or longer numbers are never forwarded.
+COPIED_STRIP_PATTERN = r"[\s\-]+"
+COPIED_MATCH_PATTERN = r"^[0-9]{4,8}$"
 
 
 def _token_string(prefix: str, attachment: dict[str, str]) -> dict[str, object]:
@@ -63,14 +81,8 @@ def _dict_text_item(key: str, value: object) -> dict[str, object]:
     }
 
 
-def build_shortcut_plist() -> dict[str, object]:
-    url_ref = {"OutputName": "Text", "OutputUUID": U_URL, "Type": "ActionOutput"}
-    tok_ref = {"OutputName": "Text", "OutputUUID": U_TOK, "Type": "ActionOutput"}
-    clean_ref = {"OutputName": "Updated Text", "OutputUUID": U_CLEAN, "Type": "ActionOutput"}
-    match_ref = {"OutputName": "Matches", "OutputUUID": U_MATCH, "Type": "ActionOutput"}
-    first_ref = {"OutputName": "Item from List", "OutputUUID": U_FIRST, "Type": "ActionOutput"}
-
-    actions: list[dict[str, object]] = [
+def _relay_prelude() -> list[dict[str, object]]:
+    return [
         # 0: Relay API URL (populated via Import Question 1)
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.gettext",
@@ -87,28 +99,57 @@ def build_shortcut_plist() -> dict[str, object]:
                 "WFTextActionText": "",
             },
         },
-        # 2: Strip currency amounts from incoming Shortcut Input (SMS text)
+    ]
+
+
+def _notification(title: str, body: str) -> dict[str, object]:
+    return {
+        "WFWorkflowActionIdentifier": "is.workflow.actions.notification",
+        "WFWorkflowActionParameters": {
+            "WFNotificationActionTitle": title,
+            "WFNotificationActionBody": body,
+            "WFNotificationActionSound": False,
+        },
+    }
+
+
+def _extract_and_post(
+    input_attachment: dict[str, str],
+    strip_pattern: str,
+    strip_replacement: str,
+    match_pattern: str,
+    source: str,
+    feedback: bool,
+) -> list[dict[str, object]]:
+    url_ref = {"OutputName": "Text", "OutputUUID": U_URL, "Type": "ActionOutput"}
+    tok_ref = {"OutputName": "Text", "OutputUUID": U_TOK, "Type": "ActionOutput"}
+    clean_ref = {"OutputName": "Updated Text", "OutputUUID": U_CLEAN, "Type": "ActionOutput"}
+    match_ref = {"OutputName": "Matches", "OutputUUID": U_MATCH, "Type": "ActionOutput"}
+    first_ref = {"OutputName": "Item from List", "OutputUUID": U_FIRST, "Type": "ActionOutput"}
+
+    actions: list[dict[str, object]] = [
+        # Normalise the input text (strip currency amounts / separators)
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.text.replace",
             "WFWorkflowActionParameters": {
                 "UUID": U_CLEAN,
-                "WFInput": _token_string("", {"Type": "ExtensionInput"}),
+                "WFInput": _token_string("", input_attachment),
                 "WFReplaceTextCaseSensitive": False,
-                "WFReplaceTextFind": CURRENCY_STRIP_PATTERN,
+                "WFReplaceTextFind": strip_pattern,
                 "WFReplaceTextRegularExpression": True,
-                "WFReplaceTextReplace": " ",
+                "WFReplaceTextReplace": strip_replacement,
             },
         },
-        # 3: Extract 4-8 digit OTP from cleaned SMS text
+        # Extract 4-8 digit OTP candidates from the cleaned text
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.text.match",
             "WFWorkflowActionParameters": {
                 "UUID": U_MATCH,
-                "WFMatchTextPattern": CODE_MATCH_PATTERN,
+                "WFMatchTextPattern": match_pattern,
                 "text": _token_string("", clean_ref),
             },
         },
-        # 3: Take the first match
+        # Take the first match
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.getitemfromlist",
             "WFWorkflowActionParameters": {
@@ -120,7 +161,7 @@ def build_shortcut_plist() -> dict[str, object]:
                 "WFItemSpecifier": "First Item",
             },
         },
-        # 4: If Item from List has any value
+        # If Item from List has any value
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
             "WFWorkflowActionParameters": {
@@ -136,7 +177,7 @@ def build_shortcut_plist() -> dict[str, object]:
                 },
             },
         },
-        # 5: POST JSON {"code": "<first>", "source": "iPhone"} with Authorization: Bearer <token>
+        # POST JSON {"code": "<first>", "source": "<source>"} with Authorization: Bearer <token>
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.downloadurl",
             "WFWorkflowActionParameters": {
@@ -156,7 +197,7 @@ def build_shortcut_plist() -> dict[str, object]:
                     "Value": {
                         "WFDictionaryFieldValueItems": [
                             _dict_text_item("code", _token_string("", first_ref)),
-                            _dict_text_item("source", "iPhone"),
+                            _dict_text_item("source", source),
                         ]
                     },
                     "WFSerializationType": "WFDictionaryFieldValue",
@@ -164,21 +205,39 @@ def build_shortcut_plist() -> dict[str, object]:
                 "WFURL": _token_string("", url_ref),
             },
         },
-        # 6: End If
+    ]
+    if feedback:
+        actions += [
+            _notification("OTP sent", "Code sent to your desktop."),
+            # Otherwise
+            {
+                "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
+                "WFWorkflowActionParameters": {
+                    "GroupingIdentifier": G_IF,
+                    "WFControlFlowMode": 1,
+                },
+            },
+            _notification("No code copied", "Tap Copy code first, then run this again."),
+        ]
+    actions.append(
+        # End If
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
             "WFWorkflowActionParameters": {
                 "GroupingIdentifier": G_IF,
                 "WFControlFlowMode": 2,
             },
-        },
-    ]
+        }
+    )
+    return actions
 
+
+def _wrap(actions: list[dict[str, object]], *, has_input: bool) -> dict[str, object]:
     return {
         "WFWorkflowActions": actions,
         "WFWorkflowClientVersion": "2605.0.5",
         "WFWorkflowHasOutputFallback": False,
-        "WFWorkflowHasShortcutInputVariables": True,
+        "WFWorkflowHasShortcutInputVariables": has_input,
         "WFWorkflowIcon": {
             "WFWorkflowIconGlyphNumber": 59746,
             "WFWorkflowIconStartColor": 4282601983,
@@ -199,7 +258,7 @@ def build_shortcut_plist() -> dict[str, object]:
                 "Text": "Write token (paste from your OTP Relay page or password manager)",
             },
         ],
-        "WFWorkflowInputContentItemClasses": ["WFStringContentItem"],
+        "WFWorkflowInputContentItemClasses": ["WFStringContentItem"] if has_input else [],
         "WFWorkflowMinimumClientVersion": 900,
         "WFWorkflowMinimumClientVersionString": "900",
         "WFWorkflowOutputContentItemClasses": [],
@@ -207,17 +266,68 @@ def build_shortcut_plist() -> dict[str, object]:
     }
 
 
+def build_shortcut_plist() -> dict[str, object]:
+    """Forward-OTP: extract the first OTP from the Message automation's SMS text."""
+    actions = _relay_prelude() + _extract_and_post(
+        {"Type": "ExtensionInput"},
+        CURRENCY_STRIP_PATTERN,
+        " ",
+        CODE_MATCH_PATTERN,
+        SMS_SOURCE,
+        feedback=False,
+    )
+    return _wrap(actions, has_input=True)
+
+
+def build_copied_shortcut_plist() -> dict[str, object]:
+    """Forward-Copied-OTP: forward the clipboard when it holds exactly one 4-8 digit code."""
+    clip_ref = {"OutputName": "Clipboard", "OutputUUID": U_CLIP, "Type": "ActionOutput"}
+    actions = (
+        _relay_prelude()
+        + [
+            {
+                "WFWorkflowActionIdentifier": "is.workflow.actions.getclipboard",
+                "WFWorkflowActionParameters": {"UUID": U_CLIP},
+            }
+        ]
+        + _extract_and_post(
+            clip_ref,
+            COPIED_STRIP_PATTERN,
+            "",
+            COPIED_MATCH_PATTERN,
+            COPIED_SOURCE,
+            feedback=True,
+        )
+    )
+    return _wrap(actions, has_input=False)
+
+
+VARIANTS = {
+    "sms": (build_shortcut_plist, "Forward-OTP.unsigned.shortcut"),
+    "copied": (build_copied_shortcut_plist, "Forward-Copied-OTP.unsigned.shortcut"),
+}
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Generate unsigned Forward-OTP.shortcut plist.")
+    parser = argparse.ArgumentParser(description="Generate an unsigned OTP-forwarding shortcut plist.")
+    parser.add_argument(
+        "--variant",
+        choices=sorted(VARIANTS),
+        default="sms",
+        help="sms = Forward-OTP (Message automation); copied = Forward-Copied-OTP (clipboard)",
+    )
     parser.add_argument(
         "-o",
         "--output",
         type=Path,
-        default=Path("Forward-OTP.unsigned.shortcut"),
+        default=None,
         help="Output path for the binary plist",
     )
     args = parser.parse_args()
-    data = build_shortcut_plist()
+    builder, default_name = VARIANTS[args.variant]
+    if args.output is None:
+        args.output = Path(default_name)
+    data = builder()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("wb") as handle:
         plistlib.dump(data, handle, fmt=plistlib.FMT_BINARY)
