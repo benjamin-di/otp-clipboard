@@ -2,6 +2,17 @@
 
 [Install from source](../README.md#install-from-source) · [Troubleshooting](#troubleshooting) · [Update or uninstall](#update-or-uninstall)
 
+## Install the Windows ZIP
+
+The self-contained x64 ZIP includes .NET 10. It runs as a development package on Windows 10 build 19041 or later and Windows 11. **Developer Mode** is a system-wide setting that permits unsigned development apps. Enabling it may require administrator approval. If your organization blocks it, leave that policy in place.
+
+1. Download **OtpClipboard-win-x64.zip** from [GitHub Releases](https://github.com/benjamin-di/otp-clipboard/releases). The automatic **Source code** archives require the SDK.
+2. To check the download, run `Get-FileHash .\OtpClipboard-win-x64.zip` in PowerShell in the download folder. Compare the SHA-256 with the value in the adjacent `.sha256` file before extracting. A checksum detects changed bytes. The ZIP has no publisher signature.
+3. Choose **Extract All** to a new local folder only you can write to. Search Windows Settings for **Developer Mode** and enable it if you accept that change.
+4. Double-click **Install.cmd** as your normal user. Open **OTP Clipboard** from Start and choose **Try a sample**. Keep the extracted folder where it is. The executable needs Windows package registration to work.
+
+The installer verifies the extracted app before registering it. It does not change Developer Mode, install certificates, request notification access or download software. Windows may flag unsigned downloads. If Windows blocks it, keep protections enabled. If files are missing or damaged, verify the ZIP and extract again to a fresh folder.
+
 ## Try the paste card
 
 ![Windows paste card with a sample six-digit code, Phone Link source, countdown bar and Paste button](paste-card.png)
@@ -75,11 +86,15 @@ Check that you opened the folder containing `OtpClipboard.sln`, Developer Mode i
 
 ## Update or uninstall
 
-To update a Git checkout, pull the new version into the same folder and run the [install command](../README.md#install-from-source) again. For a source ZIP, extract the updated files into the existing project folder first. Exit the tray app first. The script builds and registers the development package in place. Older preferences require a fresh confirmation, even if Windows already grants access.
+**Windows ZIP** — Updates are manual. Exit the tray app. Extract the next release into a new folder. Rename the old folder as a backup and move the new one to the original path. Run **Install.cmd** again. Avoid merging files from different releases. To remove, right-click **OTP Clipboard** in Start and choose **Uninstall** before deleting the folder. This may erase saved choices. You can change Developer Mode separately in Windows Settings.
+
+The source build and the ZIP share the same development package name. To switch, uninstall the previous copy first. A separate Store edition would have its own registration.
+
+**Source build** — To update a Git checkout, pull the new version into the same folder and run the [install command](../README.md#install-from-source) again. For a source ZIP, extract the updated files into the existing project folder first. Exit the tray app first. The script builds and registers the development package in place. Older preferences require a fresh confirmation, even if Windows already grants access.
 
 Development and Store packages have separate settings and permissions. If you switch editions, disable startup in the old edition and exit it first. Only one can run in a Windows session. A registered but stopped copy can stay installed. Use the current scripts for development copies only. Older scripts may stop any process with the same name.
 
-To remove OTP Clipboard, open PowerShell in the original project folder and run the following command **before** deleting the folder.
+To remove a source build, open PowerShell in the original project folder and run the following command **before** deleting the folder.
 
 ```powershell
 .\scripts\uninstall.ps1

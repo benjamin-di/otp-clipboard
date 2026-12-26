@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   build-and-test:
@@ -11,10 +15,12 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Setup .NET 10
-        uses: actions/setup-dotnet@v5
+        uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
         with:
           dotnet-version: '10.0.x'
 
@@ -31,13 +37,15 @@ jobs:
         shell: pwsh
         run: ./tests/packaging/Invoke-PackagingTests.ps1 -IncludeBuildCheck
 
-      - name: Stage and validate Development x64 MSIX (unsigned)
+      - name: Validate x64 MSIX and build the self-contained ZIP
         shell: pwsh
-        run: >
-          ./scripts/package-msix.ps1
-          -Mode Development
-          -Architecture x64
-          -OutputDir "${{ runner.temp }}\msix-dev-x64"
+        run: ./scripts/package-zip.ps1 -OutputDir "$env:RUNNER_TEMP/download-build"
+
+      - name: Test ZIP registration and removal on a disposable Windows VM
+        shell: powershell
+        env:
+          TEST_RUNNER: ${{ runner.environment }}
+        run: ./tests/packaging/Test-Download.ps1 -Zip "$env:RUNNER_TEMP/download-build/OtpClipboard-win-x64.zip"
 
       - name: Stage and validate Store ARM64 layout (synthetic identity, no signing)
         shell: pwsh
@@ -53,3 +61,25 @@ jobs:
           -PublisherDisplayName "CI Validation"
           -OutputDir "${{ runner.temp }}\msix-store-arm64"
           -StageOnly
+
+      - name: Prepare tagged release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $version = (Get-Content VERSION -Raw).Trim()
+          if ($env:GITHUB_REF_NAME -cne "v$version") { throw 'Tag does not match VERSION.' }
+          $notes = ((Get-Content CHANGELOG.md -Raw) -split '(?m)^## ')[1]
+          if (!$notes.StartsWith("[$version] - ")) { throw 'Missing changelog entry.' }
+          $notes.Substring($notes.IndexOf("`n")).Trim() | Set-Content "$env:RUNNER_TEMP/download-build/notes.md"
+
+      - name: Upload tested ZIP for publication
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-download
+          compression-level: 0
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/download-build/OtpClipboard-win-x64.zip
+            ${{ runner.temp }}/download-build/OtpClipboard-win-x64.zip.sha256
+            ${{ runner.temp }}/download-build/notes.md

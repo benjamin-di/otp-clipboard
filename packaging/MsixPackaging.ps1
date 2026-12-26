@@ -752,7 +752,7 @@ function Resolve-MakeAppxPath {
 }
 
 function Assert-PackedPayload {
-    param([string]$StagingDir, [string]$MsixPath)
+    param([string]$StagingDir, [string]$MsixPath, [switch]$Exact)
     $expected = @{}
     foreach ($file in Get-ChildItem -LiteralPath $StagingDir -File -Recurse -Force) {
         $relative = $file.FullName.Substring($StagingDir.Length + 1).Replace('\','/')
@@ -762,7 +762,7 @@ function Assert-PackedPayload {
     try {
         foreach ($entry in $archive.Entries) {
             $name = $entry.FullName.Replace('\','/')
-            if ($name -in @('AppxBlockMap.xml', '[Content_Types].xml')) { continue }
+            if (-not $Exact -and $name -in @('AppxBlockMap.xml', '[Content_Types].xml')) { continue }
             if (-not $expected.ContainsKey($name)) { throw "Unexpected packed file: $name" }
             $stream = $entry.Open()
             try { $hash = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }

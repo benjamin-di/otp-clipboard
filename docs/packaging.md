@@ -37,3 +37,11 @@ Keep the metadata and validation results with the release record. Check the comm
 5. For a regression, stop distribution where possible. Rebuild the last compatible behavior under a higher version while retaining the current consent schema and privacy controls. Test recovery through the same channel. Downgrades and uninstalling can lose settings.
 
 Public availability requires a separate decision. Update the primary install link only after the public listing and installation work.
+
+## GitHub Releases
+
+The x64 download uses the validated development layout, including its runtime and license. Run `./scripts/package-zip.ps1 -OutputDir ./artifacts/download` from the repository root with a fresh output directory. The script runs MakeAppx, packs the loose files separately and verifies every ZIP entry. Use `-StageOnly` for local ZIP checks without MakeAppx. Only the ZIP and its SHA-256 go on the release.
+
+Keep `VERSION` and the version in `Directory.Build.props` aligned. Put the release notes under a new `## [X.Y.Z] - YYYY-MM-DD` heading at the top of the changelog. After Windows CI passes, tag the current main commit `vX.Y.Z`. The release workflow repeats CI, exercises the installer on a disposable Windows runner and publishes the tested archive. A failed run should be investigated before retrying. Never replace an existing release asset. Fix regressions in a higher version.
+
+The ZIP requires Developer Mode and manual updates. Rebuild for applicable runtime servicing updates. Keep Store credentials and identities out of this workflow.
