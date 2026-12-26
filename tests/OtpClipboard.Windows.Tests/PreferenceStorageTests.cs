@@ -331,7 +331,11 @@ public class PreferenceStorageTests
                 // Hold the file open without FileShare.Delete so atomic rename fails,
                 // while FileShare.ReadWrite still permits in-place invalidation.
                 using var replaceBlocker = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                await Assert.ThrowsAnyAsync<IOException>(() => restricted.SaveAsync(path));
+                // Windows can report a denied replacement as either access
+                // denied or a sharing violation. In both cases restart must be safe.
+                var error = await Record.ExceptionAsync(() => restricted.SaveAsync(path));
+                Assert.True(error is IOException or UnauthorizedAccessException,
+                    $"Expected a blocked replacement, got {error?.GetType().Name ?? "success"}.");
             }
             else
             {
