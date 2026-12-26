@@ -1,6 +1,6 @@
 # Building a Windows package
 
-The [source installer](../README.md#install-from-source) registers a development build. The packaging script instead creates an **unsigned** self-contained MSIX for validation or Store submission. Do not distribute an unsigned build as an installer.
+The [source installer](../README.md#install-from-source) registers a development build. The packaging script instead creates an **unsigned** self-contained MSIX for validation or Store submission. Do not distribute an unsigned MSIX as an installer. The [GitHub download](#github-releases) uses the unpacked development files.
 
 Use a clean checkout of the reviewed commit, a current .NET 10 SDK, PowerShell 7 and the Windows SDK with MakeAppx. Run from the repository root.
 

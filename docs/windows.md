@@ -1,13 +1,13 @@
 # Using OTP Clipboard on Windows
 
-[Install from source](../README.md#install-from-source) · [Troubleshooting](#troubleshooting) · [Update or uninstall](#update-or-uninstall)
+[Install the ZIP](#install-the-windows-zip) · [Install from source](../README.md#install-from-source) · [Troubleshooting](#troubleshooting) · [Update or uninstall](#update-or-uninstall)
 
 ## Install the Windows ZIP
 
 The self-contained x64 ZIP includes .NET 10. It runs as a development package on Windows 10 build 19041 or later and Windows 11. **Developer Mode** is a system-wide setting that permits unsigned development apps. Enabling it may require administrator approval. If your organization blocks it, leave that policy in place.
 
-1. Download **OtpClipboard-win-x64.zip** from [GitHub Releases](https://github.com/benjamin-di/otp-clipboard/releases). The automatic **Source code** archives require the SDK.
-2. To check the download, run `Get-FileHash .\OtpClipboard-win-x64.zip` in PowerShell in the download folder. Compare the SHA-256 with the value in the adjacent `.sha256` file before extracting. A checksum detects changed bytes. The ZIP has no publisher signature.
+1. Download [OtpClipboard-win-x64.zip](https://github.com/benjamin-di/otp-clipboard/releases/latest/download/OtpClipboard-win-x64.zip) from [GitHub Releases](https://github.com/benjamin-di/otp-clipboard/releases/latest). The automatic **Source code** archives require the SDK.
+2. To check the download, run `Get-FileHash .\OtpClipboard-win-x64.zip` in PowerShell in the download folder. Compare the SHA-256 with the value in the [checksum file](https://github.com/benjamin-di/otp-clipboard/releases/latest/download/OtpClipboard-win-x64.zip.sha256) before extracting. A checksum detects changed bytes. The ZIP has no publisher signature.
 3. Choose **Extract All** to a new local folder only you can write to. Search Windows Settings for **Developer Mode** and enable it if you accept that change.
 4. Double-click **Install.cmd** as your normal user. Open **OTP Clipboard** from Start and choose **Try a sample**. Keep the extracted folder where it is. The executable needs Windows package registration to work.
 
