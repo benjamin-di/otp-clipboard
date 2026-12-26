@@ -101,7 +101,7 @@ Point the iOS Shortcuts **Message** automation (`Run Immediately`) at `http://<w
 
 ### Option A: Native Toast Bridges (Recommended — No Pipe Needed)
 
-**Sefirah** and **KDE Connect** forward Android notifications as native Windows toasts and are supported out of the box when **Phone Bridges Only** is enabled (see [README.md](../README.md#supported-phone-bridges) for the Android 15+ `RECEIVE_SENSITIVE_NOTIFICATIONS` ADB command).
+**Sefirah** and **KDE Connect** forward Android notifications as native Windows toasts and are supported out of the box when **Phone Bridges Only** is enabled. See [Android notification visibility](windows.md#sefirah-and-kde-connect) for Android 15+ limitations.
 
 ### Option B: `SmsForwarder` or `MacroDroid` → `otp-clipboard-send.exe`
 

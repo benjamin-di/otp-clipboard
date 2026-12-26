@@ -1,80 +1,59 @@
 # OTP Clipboard
 
-Lightweight, privacy-first Windows utility that watches incoming Windows notifications (supported phone bridges by default), extracts one-time verification codes (OTPs), copies them privately to the clipboard, and offers a hover-pausing floating paste card.
+**Paste verification codes on Windows without switching apps.**
 
-Built with pure **.NET 8** (`net8.0-windows10.0.26100.0`) + WinRT + native Win32 — **zero WinUI 3 / Windows App Runtime dependency**.
+When a code arrives through Phone Link or Outlook, OTP Clipboard copies just the digits. Press **Ctrl+V** or click the floating card to type them into the field you’re already using. You can leave your phone in your pocket.
 
-## Features
+[Install from source](#install-from-source) · [Supported sources](#supported-sources) · [Privacy](#privacy) · [Troubleshooting](docs/windows.md#troubleshooting)
 
-- **Dual Notification Capture + Local Outlook**:
-  - **Windows Toast Listener (`UserNotificationListener`)**: Captures incoming toast notifications directly in memory from supported phone bridges (**Phone Link**, **Sefirah**, and **KDE Connect**), local **Outlook**, or all Windows apps.
-  - **Local Outlook (Direct Copy)**: Captures OTPs from Outlook running on the same PC (Classic Outlook `OUTLOOK.EXE` toasts + full-body COM Inbox inspection for long emails, and New Outlook for Windows toasts). Because Outlook is already accessible on the unlocked PC, local Outlook OTPs copy directly to the clipboard even when **Require Unlock (Windows Hello)** is enabled for phone-forwarded codes.
-  - **Low-Latency Cached Phone Link UIA**: Automatically captures badge-only iPhone SMS from Phone Link's notification feed (even when minimized) using cached UI Automation elements triggered on notification database updates, without opening conversations or scrolling.
-- **Multilingual OTP Extraction** (`OtpClipboard.Core`):
-  - Supports English, German/Swiss TAN (`TAN`, `mTAN`, `photoTAN`, `Bestätigungscode`, `Sicherheitscode`, `Einmalpasswort`, `Prüfcode`, `Freigabecode`), Simplified & Traditional Chinese (`验证码`/`驗證碼`, `一次性密码`/`一次性密碼`, `安全码`/`安全碼`, `短訊碼`, etc.), and French/Spanish/Portuguese (`code de vérification`, `código`).
-  - Handles standard 4–8 digit codes, Google `G-123456`, and hyphenated/spaced formats (`123-456`, `123 456`, `1234-5678`) normalized to digits.
-  - Contextual fallback for short SMS (<= 220 chars) with OTP phrasing (`use ... to`, `enter ...`, `don't share`, `expires in`, `valid for`, `is your`).
-  - Strict false-positive guards against currency amounts (`$`, `€`, `£`, `HKD`, `EUR`, `CHF`, `USD`, etc.), phone numbers, dates/times, >8-digit numbers, order IDs, card last-4 digits, and bare years (`1990`–`2099`).
-  - ReDoS-protected (250ms regex timeout, 16 KB input cap).
-- **Privacy-First Clipboard**:
-  - Copies with `IsAllowedInHistory = false` and `IsRoamable = false` (never enters Windows Clipboard History or cloud sync).
-  - Retries on transient `CLIPBRD_E_CANT_OPEN` locks.
-  - **Auto-Clear Clipboard (60s)** enabled by default — only clears if the clipboard still holds the exact OTP copied.
-  - **Zero-disk-secret policy**: notification text and OTPs are never written to disk; only boolean preferences are stored in `LocalFolder`.
-- **Native Win32 Tray & Floating Paste Card**:
-  - A non-activating floating paste card sits 16 logical pixels above the active monitor's work-area corner, showing the source and grouped digits for 20 seconds. Hovering pauses the countdown; switching windows or focusing an input keeps the card visible.
-  - Click the card to type the original digits into the currently focused window (modifier keys suppress typing). Use `×` or right-click to dismiss. **Test Popup Preview** shows a synthetic example without changing the clipboard.
-  - The tray status reports in-memory latency (milliseconds from notification event or manual scan to Windows accepting the clipboard write).
-  - Tray menu: status header, `Recopy <masked>`, `Grant Notification Access...`, `Scan Current Notifications`, `Phone Bridges Only`, `Allow Local Bridge Pipe`, `Floating Paste Card`, `Auto-Clear Clipboard (60s)`, `Start with Windows`, `Pause / Resume`, `Exit`.
-- **Optional Local Bridge Pipe & CLI (`otp-clipboard-send.exe`)**:
-  - Off by default (**Allow Local Bridge Pipe**). When enabled, listens on `\\.\pipe\OtpClipboard.Ingest.v1` with an explicit `PipeSecurity` ACL (current user `ReadWrite` Allow + `NetworkSid` Deny), 1 s read timeout, 16 KiB cap, and 60 s bridge deduplication window.
-  - See [docs/bridges.md](docs/bridges.md) for iPhone (iOS Shortcuts + `ntfy` / webhook) and Android (`SmsForwarder` / `MacroDroid`) recipes.
+![A sample Phone Link message arrives with 482-910. The paste card shows 482 910 and Ctrl+V enters 482910 into the focused field.](docs/paste-demo.gif)
 
-## Supported Phone Bridges
+## Why use it with Phone Link?
 
-When **Phone Bridges Only** is enabled (default), OTP Clipboard accepts notifications from:
+You don’t have to catch the notification or click **Copy**. OTP Clipboard can also pick up iPhone texts that appear in the Phone Link feed without a Windows notification. The card stays visible for 20 seconds and pauses while you hover over it.
 
-- **Microsoft Phone Link** (`Microsoft.YourPhone_8wekyb3d8bbwe` and Windows Cross Device Experience Host `MicrosoftWindows.CrossDevice_cw5n1h2txyewy`), plus cached UIA feed capture for badge-only iPhone SMS.
-- **Sefirah** (`shrimqy.Seki-PhoneLink_*`).
-- **KDE Connect** (Microsoft Store `KDEeV.KDEConnect_*` and desktop/SnoreToast `org.kde.kdeconnect*`).
+It recognizes **4–8 digit codes** in English, German, French, Spanish, Portuguese and Chinese (Simplified and Traditional). For example, “Your login code is 482-910” becomes `482910`. The app looks for context to avoid copying unrelated numbers. Alphanumeric codes like `AX4P9Z` aren’t supported.
 
-> **Android 15+ note:** Android 15 restricts `NotificationListenerService`-based bridges (such as Sefirah and KDE Connect) from reading OTP/sensitive notifications by default. Grant the one-time permission over ADB for your Android bridge package:
+## Install from source
+
+**Windows 10 (build 19041+) or Windows 11** · **.NET 8 SDK** · **Developer Mode**
+
+There’s no packaged download yet. Your phone connection may have additional requirements.
+
+> **Before you grant access**
 >
-> ```bash
-> adb shell appops set <package> RECEIVE_SENSITIVE_NOTIFICATIONS allow
-> ```
+> Local Outlook monitoring is on by default, even with **Phone Bridges Only** checked. It can read recent Classic Outlook email bodies and copy email codes without a Windows Hello prompt. For phone codes only, [set up without Outlook](docs/windows.md#phone-codes-only).
 
-## Build, Test, and Install
-
-Requires Windows 10/11 with **Developer Mode** enabled (`Settings → System → For developers → Developer Mode`) and the **.NET 8 SDK**.
+1. Install the [.NET 8 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/8.0) and enable **Developer Mode** in Windows Settings.
+2. [Download the source ZIP](https://github.com/benjamin-di/otp-clipboard/archive/refs/heads/main.zip) and extract it to a folder you’ll keep. Windows runs the app from there.
+3. Open PowerShell in the extracted folder containing `OtpClipboard.sln` and run this command.
 
 ```powershell
-# Run unit tests
-dotnet test -c Release -p:TreatWarningsAsErrors=true
-
-# Build, register packaged app (zero certificates, zero Admin), and launch
 .\scripts\install.ps1
-
-# Uninstall
-.\scripts\uninstall.ps1
 ```
 
-On first launch, click **Allow** on the Windows Notification Access prompt so OTP Clipboard can read incoming phone bridge notifications.
+To use the defaults, choose **Allow** when Windows asks for notification access. Right-click the tray icon and choose **Test Popup Preview** to see a sample card without changing the clipboard. You can [try the card in Notepad](docs/windows.md#try-the-paste-card).
 
-On startup and resume, the first accessible Phone Link feed establishes a baseline so older cards are not copied unexpectedly. Subsequent notification updates trigger a debounced in-memory scan for new codes. Choose **Scan Current Notifications** to copy the newest available code on demand.
+[Update or uninstall](docs/windows.md#update-or-uninstall) · [Run tests](docs/windows.md#development)
 
-## Phone-Link-Free Relay (iPhone & Android)
+## Supported sources
 
-For forwarding SMS codes over HTTPS without Microsoft Phone Link or Bluetooth:
+| Where the code arrives | What to set up |
+| --- | --- |
+| iPhone or Android SMS | Pair with Microsoft Phone Link and enable notification sharing. |
+| Android via Sefirah or KDE Connect | Enable notification sync. Android 15+ can hide sensitive text. |
+| Classic Outlook | Keep Outlook running. The app can check recent messages when a notification cuts off the code. |
+| New Outlook for Windows | Enable Windows notifications with visible message text. |
 
-- **Server:** Self-hosted ephemeral OIDC-backed SSE relay in [`relay/`](relay/README.md) (zero disk persistence for OTPs).
-- **Windows / macOS Listener:** `otp-relay-listen` (`src/OtpClipboard.RelayClient`) or [`scripts/otp-relay-listen.sh`](scripts/otp-relay-listen.sh), feeding `OtpClipboard` over the opt-in local named pipe (`Allow Local Bridge Pipe`).
-- **iPhone:** 1-tap signed Shortcut [`relay/ios/Forward-OTP.shortcut`](relay/ios/Forward-OTP.shortcut) — see [`relay/ios/README.md`](relay/ios/README.md).
-- **WhatsApp codes (iPhone):** WhatsApp shows business codes only on the primary phone, so use Phone Link notifications at the desk or the 2-tap [`relay/ios/Forward-Copied-OTP.shortcut`](relay/ios/Forward-Copied-OTP.shortcut) (Copy code → Back Tap) — see [`relay/ios/README.md`](relay/ios/README.md#whatsapp--other-copy-code-apps-forward-copied-otpshortcut).
-- **Android:** SmsForwarder webhook to `POST <relay>/api/otp`.
+[Check your setup](docs/windows.md#connect-a-source) · [Use a self-hosted relay instead](docs/windows.md#optional-integrations)
 
-## Attribution & License
+## Privacy
 
-Licensed under the [MIT License](LICENSE).
+- The Windows app processes codes locally. Its settings file stores preferences and an optional unlock token hash. It leaves out codes and message text.
+- Copying replaces your current clipboard. The app requests exclusion from Windows clipboard history and sync. Other apps can still read the current clipboard.
+- By default, the app tries to clear the code after **60 seconds** if the clipboard is unchanged. Copying something else leaves that newer item alone.
+- **Require Unlock (Windows Hello)** is optional for phone codes. [Review permissions and defaults](docs/windows.md#permissions-and-defaults) before using a shared PC.
 
-The Win32 tray host, floating paste card, `UserNotificationListener` integration, clipboard retry logic, and `StartupTask` patterns are adapted from [wzp100/OtpClipboard](https://github.com/wzp100/OtpClipboard) (MIT License).
+## License and credits
+
+[MIT License](LICENSE). The tray, floating card, notification listener, clipboard retry logic and startup integration were adapted from [wzp100/OtpClipboard](https://github.com/wzp100/OtpClipboard).
