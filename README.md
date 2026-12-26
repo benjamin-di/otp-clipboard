@@ -18,7 +18,7 @@ It recognizes **4–8 digit codes** in English, German, French, Spanish, Portugu
 
 **Windows 10 (build 19041+) or Windows 11** · **.NET 8 SDK** · **Developer Mode**
 
-There’s no packaged download yet. Your phone connection may have additional requirements.
+This is a source build. The install script still requires .NET 8, which [reached end of support on November 10, 2026](https://dotnet.microsoft.com/en-us/platform/support/policy/dotnet-core). There’s no packaged download yet.
 
 > **Before you grant access**
 >
