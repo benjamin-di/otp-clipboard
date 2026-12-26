@@ -130,7 +130,7 @@ internal sealed class ClassicOutlookReader : ILocalOutlookReader
                 try
                 {
                     request.Completion.TrySetResult(
-                        ReadRecentInboxOnSta(request.MinReceivedAt, request.MaxItemsPerInbox, request.IsSeen));
+                        ReadRecentInboxOnSta(request.MinReceivedAt, request.MaxItemsPerInbox, request.IsSeen, request.Cancellation));
                 }
                 catch (Exception ex)
                 {
@@ -152,7 +152,7 @@ internal sealed class ClassicOutlookReader : ILocalOutlookReader
     private static OutlookReadResult ReadRecentInboxOnSta(
         DateTimeOffset minReceivedAt,
         int maxItemsPerInbox,
-        Func<string, bool>? isSeen)
+        Func<string, bool>? isSeen, CancellationToken cancellation)
     {
         if (!HasLiveClassicOutlookWindow())
             return new OutlookReadResult(null, OutlookRunning: false);
@@ -176,6 +176,7 @@ internal sealed class ClassicOutlookReader : ILocalOutlookReader
             {
                 for (int i = 1; i <= storeCount; i++)
                 {
+                    if (cancellation.IsCancellationRequested) return new(null, true);
                     object? store = null;
                     object? inbox = null;
                     try
@@ -184,7 +185,7 @@ internal sealed class ClassicOutlookReader : ILocalOutlookReader
                         if (store is null) continue;
                         inbox = InvokeMethod(store, "GetDefaultFolder", OlFolderInbox);
                         if (inbox is null) continue;
-                        ReadFolderViaTable(session, inbox, minReceivedAt, maxItemsPerInbox, isSeen, results);
+                        ReadFolderViaTable(session, inbox, minReceivedAt, maxItemsPerInbox, isSeen, results, cancellation);
                         readAnyInbox = true;
                     }
                     catch
@@ -199,7 +200,7 @@ internal sealed class ClassicOutlookReader : ILocalOutlookReader
                 }
             }
 
-            if (!readAnyInbox)
+            if (!readAnyInbox && !cancellation.IsCancellationRequested)
             {
                 object? defaultInbox = null;
                 try
@@ -207,7 +208,7 @@ internal sealed class ClassicOutlookReader : ILocalOutlookReader
                     defaultInbox = InvokeMethod(session, "GetDefaultFolder", OlFolderInbox);
                     if (defaultInbox is not null)
                     {
-                        ReadFolderViaTable(session, defaultInbox, minReceivedAt, maxItemsPerInbox, isSeen, results);
+                        ReadFolderViaTable(session, defaultInbox, minReceivedAt, maxItemsPerInbox, isSeen, results, cancellation);
                         readAnyInbox = true;
                     }
                 }
@@ -239,8 +240,9 @@ internal sealed class ClassicOutlookReader : ILocalOutlookReader
         DateTimeOffset minReceivedAt,
         int maxItemsPerInbox,
         Func<string, bool>? isSeen,
-        List<OutlookEmailMessage> results)
+        List<OutlookEmailMessage> results, CancellationToken cancellation)
     {
+        if (cancellation.IsCancellationRequested) return;
         string? storeId = GetProperty(inbox, "StoreID") as string;
         object? table = null;
         object? columns = null;
@@ -259,6 +261,7 @@ internal sealed class ClassicOutlookReader : ILocalOutlookReader
             InvokeMethod(columns, "Add", "Subject");
 
             InvokeMethod(table, "Sort", "ReceivedTime", true);
+            if (cancellation.IsCancellationRequested) return;
             object? rawArray = InvokeMethod(table, "GetArray", maxItemsPerInbox);
             if (rawArray is not Array rows || rows.Rank != 2) return;
 
@@ -269,6 +272,7 @@ internal sealed class ClassicOutlookReader : ILocalOutlookReader
 
             for (int r = rowStart; r <= rowEnd; r++)
             {
+                if (cancellation.IsCancellationRequested) return;
                 string? entryId = rows.GetValue(r, colStart) as string;
                 if (string.IsNullOrWhiteSpace(entryId)) continue;
 
@@ -290,7 +294,8 @@ internal sealed class ClassicOutlookReader : ILocalOutlookReader
                     continue;
                 }
 
-                string body = ReadMailBody(session, entryId, storeId);
+                if (cancellation.IsCancellationRequested) return;
+                string body = ReadMailBody(session, entryId, storeId, cancellation);
                 results.Add(new OutlookEmailMessage(entryId, receivedAt, subject, body));
             }
         }
@@ -301,7 +306,7 @@ internal sealed class ClassicOutlookReader : ILocalOutlookReader
         }
     }
 
-    private static string ReadMailBody(object session, string entryId, string? storeId)
+    private static string ReadMailBody(object session, string entryId, string? storeId, CancellationToken cancellation)
     {
         object? item = null;
         try
@@ -309,7 +314,7 @@ internal sealed class ClassicOutlookReader : ILocalOutlookReader
             item = string.IsNullOrEmpty(storeId)
                 ? InvokeMethod(session, "GetItemFromID", entryId)
                 : InvokeMethod(session, "GetItemFromID", entryId, storeId);
-            if (item is null) return string.Empty;
+            if (item is null || cancellation.IsCancellationRequested) return string.Empty;
 
             string body = GetProperty(item, "Body") as string ?? string.Empty;
             return body.Length > OtpParser.MaxInputLength ? body[..OtpParser.MaxInputLength] : body;

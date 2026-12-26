@@ -11,15 +11,45 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
-      - name: Setup .NET 8
-        uses: actions/setup-dotnet@v4
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v5
         with:
-          dotnet-version: '8.0.x'
+          dotnet-version: '10.0.x'
 
-      - name: Test
-        run: dotnet test -c Release -p:TreatWarningsAsErrors=true
+      - name: Record resolved .NET SDK and runtime
+        run: dotnet --info
 
-      - name: Build
+      - name: Build solution
         run: dotnet build OtpClipboard.sln -c Release -p:TreatWarningsAsErrors=true
+
+      - name: Test solution
+        run: dotnet test OtpClipboard.sln -c Release --no-build
+
+      - name: Packaging and source-lifecycle tests
+        shell: pwsh
+        run: ./tests/packaging/Invoke-PackagingTests.ps1 -IncludeBuildCheck
+
+      - name: Stage and validate Development x64 MSIX (unsigned)
+        shell: pwsh
+        run: >
+          ./scripts/package-msix.ps1
+          -Mode Development
+          -Architecture x64
+          -OutputDir "${{ runner.temp }}\msix-dev-x64"
+
+      - name: Stage and validate Store ARM64 layout (synthetic identity, no signing)
+        shell: pwsh
+        run: >
+          ./scripts/package-msix.ps1
+          -Mode Store
+          -Architecture arm64
+          -Version 1.0.0.0
+          -InitialRelease
+          -PackageName "OtpClipboard.CiValidation"
+          -Publisher "CN=00000000-0000-0000-0000-000000000000"
+          -DisplayName "OTP Clipboard"
+          -PublisherDisplayName "CI Validation"
+          -OutputDir "${{ runner.temp }}\msix-store-arm64"
+          -StageOnly

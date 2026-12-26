@@ -159,7 +159,7 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
 
     // Runs on an MTA worker. Only queries realized top-N notification cards.
     // Never navigates Phone Link, expands a conversation, or changes window state.
-    internal PhoneLinkReadResult ReadCards(int maxCards = DefaultMaxCards)
+    internal PhoneLinkReadResult ReadCards(int maxCards = DefaultMaxCards, CancellationToken cancellation = default)
     {
         if (maxCards <= 0) return new PhoneLinkReadResult([], PhoneLinkRunning: true);
         if (IsDisposed()) return new PhoneLinkReadResult(null, PhoneLinkRunning: false);
@@ -167,6 +167,7 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
         bool phoneLinkRunning = false;
         for (int attempt = 0; attempt < 2; attempt++)
         {
+            if (cancellation.IsCancellationRequested) return new(null, false);
             var (resolved, running) = GetOrResolveNotificationsList();
             phoneLinkRunning = running;
             if (resolved is null)
@@ -177,7 +178,9 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
 
             try
             {
-                var cards = ReadTopCards(_uia.Value, resolved.Value.Element, maxCards);
+                if (cancellation.IsCancellationRequested) return new(null, false);
+                var cards = ReadTopCards(_uia.Value, resolved.Value.Element, maxCards, cancellation);
+                if (cancellation.IsCancellationRequested) return new(null, false);
                 EnsureSubscribedIfMonitoring(resolved.Value.Element, resolved.Value.ProcessId, resolved.Value.WindowHandle);
                 return new PhoneLinkReadResult(cards, PhoneLinkRunning: true);
             }
@@ -388,7 +391,7 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
         return handles;
     }
 
-    private static List<string> ReadTopCards(IUIAutomation uia, IUIAutomationElement listElement, int maxCards)
+    private static List<string> ReadTopCards(IUIAutomation uia, IUIAutomationElement listElement, int maxCards, CancellationToken cancellation)
     {
         IUIAutomationCacheRequest? walkCache = null;
         IUIAutomationTreeWalker? walker = null;
@@ -402,12 +405,13 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
             int maxSiblings = Math.Max(maxCards * 8, 20);
             int visited = 0;
 
+            if (cancellation.IsCancellationRequested) return rows;
             node = walker.GetFirstChildElementBuildCache(listElement, walkCache);
             for (; node is not null && visited < maxSiblings && rows.Count < maxCards; visited++)
             {
                 if (IsNotificationCard(node.CachedControlType, node.CachedClassName, node.CachedAutomationId))
                 {
-                    string? label = ExtractCardLabel(uia, node);
+                    string? label = ExtractCardLabel(uia, node, cancellation);
                     if (label is not null)
                         rows.Add(label);
                 }
@@ -430,7 +434,7 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
                                     if (!IsNotificationCard(child.CachedControlType, child.CachedClassName, child.CachedAutomationId))
                                         continue;
 
-                                    string? label = ExtractCardLabel(uia, child);
+                                    string? label = ExtractCardLabel(uia, child, cancellation);
                                     if (label is not null)
                                         rows.Add(label);
                                 }
@@ -448,6 +452,7 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
                 }
 
                 if (rows.Count >= maxCards) break;
+                if (cancellation.IsCancellationRequested) return rows;
                 IUIAutomationElement? next = walker.GetNextSiblingElementBuildCache(node, walkCache);
                 Uia3.Release(node);
                 node = next;
@@ -471,6 +476,7 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
                     classNameCond = uia.CreatePropertyCondition(UiaPropertyIds.ClassName, CardClassName);
                     andCond = uia.CreateAndCondition(controlTypeCond, classNameCond);
 
+                    if (cancellation.IsCancellationRequested) return rows;
                     cards = listElement.FindAllBuildCache(UiaTreeScope.Descendants, andCond, fallbackCache);
                     if (cards is not null)
                     {
@@ -512,7 +518,7 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
         }
     }
 
-    private static string? ExtractCardLabel(IUIAutomation uia, IUIAutomationElement card)
+    private static string? ExtractCardLabel(IUIAutomation uia, IUIAutomationElement card, CancellationToken cancellation)
     {
         string? direct = BuildCardLabel(card.CachedName, null);
         if (direct is not null) return direct;
@@ -557,6 +563,7 @@ internal sealed class PhoneLinkNotificationReader : IDisposable
         try
         {
             subtreeCache = CreateCardCacheRequest(uia, UiaTreeScope.Element | UiaTreeScope.Subtree, UiaAutomationElementMode.None);
+            if (cancellation.IsCancellationRequested) return null;
             refreshed = card.BuildUpdatedCache(subtreeCache);
             List<string?>? nestedTexts = null;
             CollectCachedTextNames(refreshed, ref nestedTexts);

@@ -2,12 +2,12 @@
 
 OTP Clipboard includes an optional, **off-by-default** local named pipe (`\\.\pipe\OtpClipboard.Ingest.v1`) and a one-shot helper CLI (`otp-clipboard-send.exe`) so you can ingest verification codes from phones or scripts without Microsoft Phone Link.
 
-Enable **Allow Local Bridge Pipe** from the tray menu before using these recipes.
+In **Settings → Advanced**, select **Local bridge pipe**, confirm the choice and save. You can leave the other sources off. Build the sender separately if needed.
 
 ## Security Model
 
 - **Local-only ACL**: the named pipe grants `ReadWrite` only to your current Windows user SID and explicitly denies `NetworkSid` (blocking remote SMB named-pipe access even under the same account).
-- **Bounded & in-memory**: 1 s read timeout, 16 KiB frame cap, zero JSON dependencies, and zero disk writes of message text or OTP digits.
+- **Bounded & in-memory**: 1 s read timeout, 16 KiB frame cap, and zero disk writes of message text or OTP digits.
 - **Privacy-preserving clipboard**: bridge-ingested codes use `IsAllowedInHistory = false`, `IsRoamable = false`, 60 s auto-clear, and a 60 s deduplication window (so a delayed Phone Link notification does not double-copy).
 - **Distinct paste card**: bridge codes display `<Source> (Bridge) · Copied` on the floating paste card.
 
@@ -28,7 +28,7 @@ Responses printed to stdout (single line):
 
 | Response | Exit Code | Meaning |
 | --- | --- | --- |
-| `OK` | `0` | Code copied to clipboard |
+| `OK` | `0` | Request accepted. A protected copy can still require Windows Hello. |
 | `DUPLICATE` | `0` | Same code already copied within the 60 s bridge window |
 | `NO_OTP` | `0` | `text` contained no recognizable verification code |
 | `PAUSED` | `2` | OTP Clipboard is paused |
@@ -101,7 +101,7 @@ Point the iOS Shortcuts **Message** automation (`Run Immediately`) at `http://<w
 
 ### Option A: Native Toast Bridges (Recommended — No Pipe Needed)
 
-**Sefirah** and **KDE Connect** forward Android notifications as native Windows toasts and are supported out of the box when **Phone Bridges Only** is enabled. See [Android notification visibility](windows.md#sefirah-and-kde-connect) for Android 15+ limitations.
+**Sefirah** and **KDE Connect** forward Android notifications as native Windows toasts and are supported out of the box when **Phone notifications** is enabled. See [Android notification visibility](windows.md#sefirah-and-kde-connect) for Android 15+ limitations.
 
 ### Option B: `SmsForwarder` or `MacroDroid` → `otp-clipboard-send.exe`
 

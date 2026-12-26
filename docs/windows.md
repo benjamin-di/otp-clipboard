@@ -10,13 +10,11 @@ With a blank Notepad document open, choose **Test Popup Preview** from the tray 
 
 ## Phone codes only
 
-Windows grants notification access to the app as a whole. The tray menu controls which sources the app processes.
+Leave **Phone notifications** selected and keep **Outlook on this PC**, **Other Windows apps** and **Local bridge pipe** off. Select **Continue**. Windows grants notification access to the whole app. OTP Clipboard checks each notification’s source before reading its text.
 
-1. If you want to exclude Outlook from the start, decline the first notification access prompt.
-2. Right-click the OTP Clipboard tray icon. Keep **Phone Bridges Only** checked and uncheck **Local Outlook (Direct Copy)**.
-3. Choose **Grant Notification Access...**. If Windows opens notification privacy settings, enable access for OTP Clipboard there. Restart the app from Start if the tray still reports access denied.
+To change your choices, open OTP Clipboard from Start or select **Settings** in the tray. Choose **Save** to apply them. After setup, you can turn every source off. Closing setup before you continue exits without requesting access or enabling startup.
 
-The tray status should read **Listening (Phone Bridges)**. If it mentions Outlook, check both settings again. Turning off **Phone Bridges Only** allows notifications from any Windows app, including Outlook, even when direct Outlook monitoring is off.
+If permission was denied, use **Open Windows settings** to change notification access and return to the app. Select **Check again** if needed. A dismissed prompt can be retried here. **Try a sample** works without access and only fills the example box in this window.
 
 ## Connect a source
 
@@ -28,28 +26,30 @@ OTP Clipboard checks new Windows notifications. It also uses Windows UI Automati
 
 ### Sefirah and KDE Connect
 
-Pair your Android phone with the desktop app and enable notification sync. Confirm that Windows receives a notification with the message text. Both apps work with **Phone Bridges Only** enabled.
+Pair your Android phone with the desktop app and enable notification sync. Confirm that Windows receives a notification with the message text. Both apps work with **Phone notifications** enabled.
 
 On Android 15 and later, the system may redact verification codes before a notification reaches the PC. Check your bridge’s sensitive notification support and permission guidance. OTP Clipboard can’t recover hidden text.
 
 ### Outlook
 
-Enable **Local Outlook (Direct Copy)** in the tray. Both Outlook versions can supply codes through Windows notifications. Classic Outlook also supports reading recent Inbox messages while it’s running. New Outlook relies on visible notification text, so a truncated preview can miss the code.
+Enable **Outlook on this PC** in Settings. Both Outlook versions can supply codes through Windows notifications. Classic Outlook also supports reading recent Inbox messages while it’s running. New Outlook relies on visible notification text, so a truncated preview can miss the code.
 
 ## Permissions and defaults
 
-| Tray setting | Default | Effect |
+| Setting | Initial choice | What it does |
 | --- | --- | --- |
-| Phone Bridges Only | On | Filters Windows notifications to Phone Link, Sefirah and KDE Connect, plus the separate Outlook exception below. |
-| Local Outlook (Direct Copy) | On | Allows local Outlook notifications and recent Classic Outlook Inbox checks. These codes copy directly even when Require Unlock is on. |
-| Require Unlock (Windows Hello) | Off | When enabled, phone codes normally appear masked and wait for approval before copying. |
-| Floating Paste Card | On | Click to type into the focused field. Right-click or use × to dismiss. |
-| Auto-Clear Clipboard (60s) | On | Attempts to remove the copied code if it still owns the clipboard. The timer needs the app to stay running. |
-| Allow Local Bridge Pipe | Off | Accepts messages from programs running as your Windows user. Only enable it for a trusted integration. |
+| Phone notifications | Selected | Includes Phone Link feed cards, Sefirah and KDE Connect. Mobile Outlook messages mirrored by your phone count as phone notifications. |
+| Outlook on this PC | Off | Includes local Outlook notifications and recent Classic Outlook Inbox messages. These codes skip Windows Hello. |
+| Other Windows apps | Off | Includes notifications from other apps, excluding recognized phone bridges and local Outlook. |
+| Local bridge pipe | Off | Accepts requests from programs running as your Windows user. A bridge-only setup needs no Windows notification access. |
+| Require Windows Hello | Off | Masks phone and advanced-source codes until approval, even if the floating card is off. If Hello is unavailable, set it up in Windows **Accounts → Sign-in options**. |
+| Floating paste card | On | Click to type into the focused field. Right-click or use × to dismiss. |
+| Clear clipboard | On | Tries to remove a copied code after 60 seconds if the clipboard is unchanged and the app is running. |
+| Start with Windows | Off on new installs | Starts in the tray at sign-in after setup. Windows policy or **Apps → Startup** can prevent changes. |
 
-An advanced local bridge integration can preauthorize a single copy with a short-lived unlock lease. This requires configuring an unlock token hash and enabling the local pipe.
+Both advanced sources require extra confirmation. A configured local bridge with a matching unlock token can preauthorize one protected copy for a short time. Only enable it for a trusted integration.
 
-Use **Pause** to suspend automatic monitoring and **Resume** to restart it. **Start with Windows** controls launch at sign-in. The app keeps preferences in local app storage. Other software, including notification sources and clipboard managers, may retain its own history.
+**Pause** stops monitoring and disables manual scans. **Resume** starts with a fresh baseline. Locking Windows, changing sources or losing notification access dismisses pending cards and cancels queued work. A code that is still on the clipboard may clear early. [Privacy policy](../PRIVACY.md)
 
 ## Troubleshooting
 
@@ -65,13 +65,19 @@ Choose **Scan Current Notifications** to look for the newest accessible code. Th
 
 Focus the intended field, release modifier keys and try again. Some apps block simulated typing. Use **Ctrl+V** if the code was copied.
 
+**Settings couldn’t be saved.**
+
+Monitoring has stopped. Free space or restore write access to the app’s storage, then select **Retry**. If Windows prevented all changes, old settings could return on restart. Revoke notification access in Windows Settings and keep the app closed until storage works.
+
 **PowerShell can’t run the installer.**
 
-Check that you opened the folder containing `OtpClipboard.sln`, Developer Mode is on and `dotnet --list-sdks` includes an 8.x SDK. If your device blocks scripts or Developer Mode by policy, ask your administrator before continuing.
+Check that you opened the folder containing `OtpClipboard.sln`, Developer Mode is on and `dotnet --list-sdks` includes a 10.x SDK and `dotnet --version` selects it. If your device blocks scripts or Developer Mode by policy, ask your administrator before continuing.
 
 ## Update or uninstall
 
-To update a Git checkout, pull the new version into the same folder and run the [install command](../README.md#install-from-source) again. For a source ZIP, extract the updated files into the existing project folder first. The script stops the running app, rebuilds it and registers it in place.
+To update a Git checkout, pull the new version into the same folder and run the [install command](../README.md#install-from-source) again. For a source ZIP, extract the updated files into the existing project folder first. Exit the tray app first. The script builds and registers the development package in place. Older preferences require a fresh confirmation, even if Windows already grants access.
+
+Development and Store packages have separate settings and permissions. If you switch editions, disable startup in the old edition and exit it first. Only one can run in a Windows session. A registered but stopped copy can stay installed. Use the current scripts for development copies only. Older scripts may stop any process with the same name.
 
 To remove OTP Clipboard, open PowerShell in the original project folder and run the following command **before** deleting the folder.
 
@@ -84,12 +90,12 @@ To remove OTP Clipboard, open PowerShell in the original project folder and run 
 The standard Windows setup needs no relay. A relay sends codes over the network to a server you control. Anyone who operates the server may be able to see the codes.
 
 - [Local bridge and CLI](bridges.md) covers the Windows named pipe and separate sender.
-- [Self-hosted relay](../relay/README.md) covers the server and phone clients. On Windows, use the [relay listener](../src/OtpClipboard.RelayClient/) with **Allow Local Bridge Pipe** enabled.
+- [Self-hosted relay](../relay/README.md) covers the server and phone clients. On Windows, use the [relay listener](../src/OtpClipboard.RelayClient/) with **Local bridge pipe** enabled.
 - [iPhone Shortcuts](../relay/ios/README.md) covers SMS automation and manually forwarding a copied code from apps such as WhatsApp. This route requires a configured relay.
 
 ## Development
 
-The tray app uses .NET 8, WinRT and Win32. The [install script](../scripts/install.ps1) builds the tray app only. The sender and relay listener are separate projects.
+The tray app uses .NET 10, WinRT and Win32. The [install script](../scripts/install.ps1) builds the tray app only. The sender and relay listener are separate projects.
 
 The [source filter](../src/OtpClipboard.Core/NotificationSource.cs) checks Windows app identities. The [parser](../src/OtpClipboard.Core/OtpParser.cs) uses surrounding words to recognize formats such as “G-482910 is your Google verification code” and “Your login code is 482 910”. It checks for dates, amounts and other common false matches. The input limit is 16,384 UTF-16 code units and each regex match has a 250 ms timeout.
 
@@ -99,4 +105,4 @@ Run the solution tests on Windows from the project root.
 dotnet test -c Release -p:TreatWarningsAsErrors=true
 ```
 
-See the [parser tests](../tests/OtpClipboard.Core.Tests/OtpParserTests.cs) for supported message formats, including examples that should be ignored. Use synthetic messages in bug reports and remove account details from screenshots.
+See [Windows packaging](packaging.md) for unsigned validation builds. See the [parser tests](../tests/OtpClipboard.Core.Tests/OtpParserTests.cs) for supported message formats, including examples that should be ignored. Use synthetic messages in bug reports and remove account details from screenshots.

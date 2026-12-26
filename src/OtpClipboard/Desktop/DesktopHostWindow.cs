@@ -65,11 +65,12 @@ internal sealed class DesktopHostWindow : IDisposable
     /// <summary>
     /// Drains all queued Win32 messages. Returns false once WM_QUIT is received.
     /// </summary>
-    public bool PumpPendingMessages()
+    public bool PumpPendingMessages(SettingsWindow? settings = null)
     {
         while (PeekMessage(out MSG message, IntPtr.Zero, 0, 0, PM_REMOVE))
         {
             if (message.Message == WM_QUIT) return false;
+            if (settings?.Preprocess(ref message) == true) continue;
             TranslateMessage(ref message);
             DispatchMessage(ref message);
         }

@@ -29,17 +29,10 @@ public class NotificationMonitorAndPopupTests
                 using var clipboard = new ClipboardService(dispatcher);
                 using var monitor = new NotificationMonitorService(dispatcher, clipboard);
                 var actions = new TrayMenuActions(
-                    GetState: () => new TrayMenuState("Test", null, false, true, true, false, true, true, false, false, false, false),
+                    GetState: () => new TrayMenuState("Test", null, false, false),
                     RecopyLast: () => { },
-                    GrantNotificationAccess: () => { },
+                    Settings: () => { },
                     ScanNow: () => { },
-                    TogglePhoneLinkOnly: () => { },
-                    ToggleWatchLocalOutlook: () => { },
-                    ToggleAllowLocalBridgePipe: () => { },
-                    ToggleShowPopup: () => { },
-                    ToggleAutoClearClipboard: () => { },
-                    ToggleRequireUnlock: () => { },
-                    ToggleStartWithWindows: () => { },
                     TogglePause: () => { },
                     Exit: () => { });
 
@@ -101,17 +94,10 @@ public class NotificationMonitorAndPopupTests
             {
                 using var hostWindow = new DesktopHostWindow();
                 var actions = new TrayMenuActions(
-                    GetState: () => new TrayMenuState("Test", null, false, true, true, false, true, true, false, false, false, false),
+                    GetState: () => new TrayMenuState("Test", null, false, false),
                     RecopyLast: () => { },
-                    GrantNotificationAccess: () => { },
+                    Settings: () => { },
                     ScanNow: () => { },
-                    TogglePhoneLinkOnly: () => { },
-                    ToggleWatchLocalOutlook: () => { },
-                    ToggleAllowLocalBridgePipe: () => { },
-                    ToggleShowPopup: () => { },
-                    ToggleAutoClearClipboard: () => { },
-                    ToggleRequireUnlock: () => { },
-                    ToggleStartWithWindows: () => { },
                     TogglePause: () => { },
                     Exit: () => { });
 
@@ -211,7 +197,11 @@ public class NotificationMonitorAndPopupTests
                 using var dispatcher = new BackgroundDispatcher();
                 SynchronizationContext.SetSynchronizationContext(dispatcher);
                 using var clipboard = new ClipboardService(dispatcher);
-                using var monitor = new NotificationMonitorService(dispatcher, clipboard);
+                using var monitor = new NotificationMonitorService(dispatcher, clipboard, $"Test.{Guid.NewGuid():N}");
+                monitor.Preferences.ConsentConfirmed = true;
+                monitor.Preferences.WatchPhone = false;
+                monitor.Preferences.AllowLocalBridgePipe = true;
+                monitor.RefreshAccess();
                 monitor.Preferences.ShowPopup = false;
 
                 Task work = Task.Run(async () =>
@@ -276,7 +266,11 @@ public class NotificationMonitorAndPopupTests
                 using var dispatcher = new BackgroundDispatcher();
                 SynchronizationContext.SetSynchronizationContext(dispatcher);
                 using var clipboard = new ClipboardService(dispatcher, autoClearDelay: TimeSpan.FromMilliseconds(150));
-                using var monitor = new NotificationMonitorService(dispatcher, clipboard);
+                using var monitor = new NotificationMonitorService(dispatcher, clipboard, $"Test.{Guid.NewGuid():N}");
+                monitor.Preferences.ConsentConfirmed = true;
+                monitor.Preferences.WatchPhone = false;
+                monitor.Preferences.AllowLocalBridgePipe = true;
+                monitor.RefreshAccess();
                 monitor.Preferences.ShowPopup = false;
                 monitor.Preferences.AutoClearClipboard = true;
 
@@ -329,22 +323,19 @@ public class NotificationMonitorAndPopupTests
                 SynchronizationContext.SetSynchronizationContext(dispatcher);
                 using var hostWindow = new DesktopHostWindow();
                 using var clipboard = new ClipboardService(dispatcher);
-                using var monitor = new NotificationMonitorService(dispatcher, clipboard);
+                using var monitor = new NotificationMonitorService(dispatcher, clipboard, $"Test.{Guid.NewGuid():N}");
+                monitor.Preferences.ConsentConfirmed = true;
+                monitor.Preferences.WatchPhone = false;
+                monitor.Preferences.AllowLocalBridgePipe = true;
+                monitor.RefreshAccess();
                 monitor.Preferences.ShowPopup = false; // Even with ShowPopup=false, RequireUnlock still raises locked popup
                 monitor.Preferences.RequireUnlock = true;
 
                 var actions = new TrayMenuActions(
-                    GetState: () => new TrayMenuState("Test", null, false, true, true, false, false, true, true, false, false, false),
+                    GetState: () => new TrayMenuState("Test", null, false, false),
                     RecopyLast: () => { },
-                    GrantNotificationAccess: () => { },
+                    Settings: () => { },
                     ScanNow: () => { },
-                    TogglePhoneLinkOnly: () => { },
-                    ToggleWatchLocalOutlook: () => { },
-                    ToggleAllowLocalBridgePipe: () => { },
-                    ToggleShowPopup: () => { },
-                    ToggleAutoClearClipboard: () => { },
-                    ToggleRequireUnlock: () => { },
-                    ToggleStartWithWindows: () => { },
                     TogglePause: () => { },
                     Exit: () => { });
 
@@ -357,7 +348,7 @@ public class NotificationMonitorAndPopupTests
                     var (shown, _) = desktop.ShowLockedCode(code, source, async (_, lockedCode, lockedSource) =>
                     {
                         if (!nextUnlockSucceeds) return false;
-                        return await monitor.CommitUnlockedCodeAsync(lockedCode, lockedSource);
+                        return await monitor.CommitUnlockedCodeAsync(lockedCode, lockedSource, () => desktop.IsPopupLocked);
                     });
                     Assert.True(shown);
                     lockedShown.Set();
@@ -440,7 +431,11 @@ public class NotificationMonitorAndPopupTests
                 using var dispatcher = new BackgroundDispatcher();
                 SynchronizationContext.SetSynchronizationContext(dispatcher);
                 using var clipboard = new ClipboardService(dispatcher);
-                using var monitor = new NotificationMonitorService(dispatcher, clipboard);
+                using var monitor = new NotificationMonitorService(dispatcher, clipboard, null, new ConsentTests.Mail(), new ConsentTests.Feed());
+                monitor.Preferences.ConsentConfirmed = true;
+                monitor.Preferences.WatchPhone = false;
+                monitor.Preferences.WatchLocalOutlook = true;
+                monitor.RefreshAccess();
                 monitor.Preferences.ShowPopup = true;
                 monitor.Preferences.RequireUnlock = true;
 
@@ -523,7 +518,11 @@ public class NotificationMonitorAndPopupTests
                 using var dispatcher = new BackgroundDispatcher();
                 SynchronizationContext.SetSynchronizationContext(dispatcher);
                 using var clipboard = new ClipboardService(dispatcher);
-                using var monitor = new NotificationMonitorService(dispatcher, clipboard);
+                using var monitor = new NotificationMonitorService(dispatcher, clipboard, $"Test.{Guid.NewGuid():N}");
+                monitor.Preferences.ConsentConfirmed = true;
+                monitor.Preferences.WatchPhone = false;
+                monitor.Preferences.AllowLocalBridgePipe = true;
+                monitor.RefreshAccess();
                 monitor.Preferences.ShowPopup = false;
                 monitor.Preferences.RequireUnlock = true;
 

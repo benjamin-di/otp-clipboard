@@ -165,7 +165,13 @@ public class LocalBridgePipeTests
                 // Pump dispatcher while running async bridge verification on a worker task.
                 Task testWork = Task.Run(async () =>
                 {
-                    await monitor.SetAllowLocalBridgePipeAsync(true);
+                    dispatcher.Send(_ =>
+                    {
+                        monitor.Preferences.ConsentConfirmed = true;
+                        monitor.Preferences.WatchPhone = false;
+                        monitor.Preferences.AllowLocalBridgePipe = true;
+                        monitor.RefreshAccess();
+                    }, null);
                     Assert.True(monitor.IsLocalBridgeRunning);
 
                     // 1. Text mode -> OK, copies with IsAllowedInHistory=false & IsRoamable=false, source "<src> (Bridge)"
@@ -219,7 +225,11 @@ public class LocalBridgePipeTests
                     }
 
                     // 7. Disabling preference stops listening pipe immediately.
-                    await monitor.SetAllowLocalBridgePipeAsync(false);
+                    dispatcher.Send(_ =>
+                    {
+                        monitor.Preferences.AllowLocalBridgePipe = false;
+                        monitor.RefreshAccess();
+                    }, null);
                     Assert.False(monitor.IsLocalBridgeRunning);
                     var r7 = await RunSendCliAsync(["--pipe", pipeName, "--source", "iPhone", "--code", "246810"]);
                     Assert.Equal(1, r7.ExitCode);

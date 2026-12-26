@@ -3,9 +3,10 @@
   xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
   xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
+  xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
   xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-  IgnorableNamespaces="uap uap3 desktop rescap">
+  IgnorableNamespaces="uap uap3 uap10 desktop rescap">
 
   <Identity
     Name="OtpClipboard.Local"
@@ -43,6 +44,7 @@
       <Extensions>
         <desktop:Extension
           Category="windows.startupTask"
+          uap10:Parameters="--startup"
           Executable="OtpClipboard.exe"
           EntryPoint="Windows.FullTrustApplication">
           <desktop:StartupTask

@@ -8,29 +8,14 @@ namespace OtpClipboard.Desktop;
 internal sealed record TrayMenuState(
     string StatusHeader,
     string? RecopyMaskedCode,
-    bool NeedsNotificationAccess,
-    bool PhoneLinkOnly,
-    bool WatchLocalOutlook,
-    bool AllowLocalBridgePipe,
-    bool ShowPopup,
-    bool AutoClearClipboard,
-    bool RequireUnlock,
-    bool? StartWithWindows,
-    bool CanChangeStartup,
+    bool CanScan,
     bool IsPaused);
 
 internal sealed record TrayMenuActions(
     Func<TrayMenuState> GetState,
     Action RecopyLast,
-    Action GrantNotificationAccess,
+    Action Settings,
     Action ScanNow,
-    Action TogglePhoneLinkOnly,
-    Action ToggleWatchLocalOutlook,
-    Action ToggleAllowLocalBridgePipe,
-    Action ToggleShowPopup,
-    Action ToggleAutoClearClipboard,
-    Action ToggleRequireUnlock,
-    Action ToggleStartWithWindows,
     Action TogglePause,
     Action Exit);
 
@@ -44,17 +29,13 @@ internal sealed class DesktopIntegration : IDisposable
     private const uint FrameMs = 32;
     private const uint CmdPreview = 110;
     private const uint CmdRecopy = 101;
-    private const uint CmdGrantAccess = 102;
+    private const uint CmdSettings = 102;
     private const uint CmdScanNow = 103;
-    private const uint CmdPhoneLinkOnly = 104;
-    private const uint CmdShowPopup = 105;
-    private const uint CmdAutoClear = 106;
-    private const uint CmdStartup = 107;
     private const uint CmdPauseResume = 108;
     private const uint CmdExit = 109;
-    private const uint CmdAllowLocalBridgePipe = 111;
-    private const uint CmdRequireUnlock = 112;
-    private const uint CmdWatchLocalOutlook = 113;
+
+    private const uint CmdPrivacy = 114;
+    private const uint CmdSupport = 115;
 
     private readonly TrayMenuActions _actions;
     private readonly uint _uiThread;
@@ -80,6 +61,10 @@ internal sealed class DesktopIntegration : IDisposable
     private PopupFonts? _fonts;
 
     public event Action<bool>? SessionLockChanged;
+    public event Action? RefreshRequested;
+    public event Action? CardDismissed;
+    internal long CardGeneration => _cardGeneration;
+    internal void DismissPopup() => DismissCore();
     public bool IsTrayAvailable { get; private set; }
     internal bool IsPopupVisible => _visible && _popup != IntPtr.Zero && IsWindowVisible(_popup);
     internal bool IsPopupLocked => _visible && _locked;
@@ -448,6 +433,7 @@ internal sealed class DesktopIntegration : IDisposable
 
     private void FillCode()
     {
+        RefreshRequested?.Invoke();
         if (!_visible || _countdown.Remaining == TimeSpan.Zero || ModifiersDown()) return;
         if (_pressedTarget == default || _pressedTarget != CurrentTarget()) return;
 
@@ -516,6 +502,7 @@ internal sealed class DesktopIntegration : IDisposable
         IntPtr menuMonitor = IntPtr.Zero;
         try
         {
+            RefreshRequested?.Invoke();
             TrayMenuState state = _actions.GetState();
 
             AppendMenu(menu, MF_STRING | MF_DISABLED | MF_GRAYED, UIntPtr.Zero, state.StatusHeader);
@@ -526,33 +513,13 @@ internal sealed class DesktopIntegration : IDisposable
                 AppendMenu(menu, MF_STRING, new UIntPtr(CmdRecopy), $"Recopy {state.RecopyMaskedCode}");
             }
 
-            if (state.NeedsNotificationAccess)
-            {
-                AppendMenu(menu, MF_STRING, new UIntPtr(CmdGrantAccess), "Grant Notification Access...");
-            }
-
-            AppendMenu(menu, MF_STRING, new UIntPtr(CmdScanNow), "Scan Current Notifications");
+            AppendMenu(menu, MF_STRING, new UIntPtr(CmdSettings), "Settings…");
+            AppendMenu(menu, MF_STRING | (state.CanScan ? 0 : MF_DISABLED | MF_GRAYED),
+                new UIntPtr(CmdScanNow), "Scan Current Notifications");
             AppendMenu(menu, MF_STRING, new UIntPtr(CmdPreview), "Test Popup Preview");
             AppendMenu(menu, MF_SEPARATOR, UIntPtr.Zero, null);
-
-            AppendMenu(menu, MF_STRING | (state.PhoneLinkOnly ? MF_CHECKED : 0),
-                new UIntPtr(CmdPhoneLinkOnly), "Phone Bridges Only");
-            AppendMenu(menu, MF_STRING | (state.WatchLocalOutlook ? MF_CHECKED : 0),
-                new UIntPtr(CmdWatchLocalOutlook), "Local Outlook (Direct Copy)");
-            AppendMenu(menu, MF_STRING | (state.AllowLocalBridgePipe ? MF_CHECKED : 0),
-                new UIntPtr(CmdAllowLocalBridgePipe), "Allow Local Bridge Pipe");
-            AppendMenu(menu, MF_STRING | (state.ShowPopup ? MF_CHECKED : 0),
-                new UIntPtr(CmdShowPopup), "Floating Paste Card");
-            AppendMenu(menu, MF_STRING | (state.AutoClearClipboard ? MF_CHECKED : 0),
-                new UIntPtr(CmdAutoClear), "Auto-Clear Clipboard (60s)");
-            AppendMenu(menu, MF_STRING | (state.RequireUnlock ? MF_CHECKED : 0),
-                new UIntPtr(CmdRequireUnlock), "Require Unlock (Windows Hello)");
-
-            uint startupFlags = MF_STRING |
-                (state.StartWithWindows == true ? MF_CHECKED : 0) |
-                (state.CanChangeStartup ? 0 : MF_DISABLED | MF_GRAYED);
-            AppendMenu(menu, startupFlags, new UIntPtr(CmdStartup), "Start with Windows");
-
+            AppendMenu(menu, MF_STRING, new UIntPtr(CmdPrivacy), "Privacy Policy");
+            AppendMenu(menu, MF_STRING, new UIntPtr(CmdSupport), "Help and Support");
             AppendMenu(menu, MF_SEPARATOR, UIntPtr.Zero, null);
             AppendMenu(menu, MF_STRING, new UIntPtr(CmdPauseResume), state.IsPaused ? "Resume" : "Pause");
             AppendMenu(menu, MF_STRING, new UIntPtr(CmdExit), "Exit");
@@ -586,15 +553,10 @@ internal sealed class DesktopIntegration : IDisposable
         {
             case CmdPreview: ShowCode("482910", "OTP Clipboard · Preview", menuMonitor); break;
             case CmdRecopy: _actions.RecopyLast(); break;
-            case CmdGrantAccess: _actions.GrantNotificationAccess(); break;
+            case CmdSettings: _actions.Settings(); break;
             case CmdScanNow: _actions.ScanNow(); break;
-            case CmdPhoneLinkOnly: _actions.TogglePhoneLinkOnly(); break;
-            case CmdWatchLocalOutlook: _actions.ToggleWatchLocalOutlook(); break;
-            case CmdAllowLocalBridgePipe: _actions.ToggleAllowLocalBridgePipe(); break;
-            case CmdShowPopup: _actions.ToggleShowPopup(); break;
-            case CmdAutoClear: _actions.ToggleAutoClearClipboard(); break;
-            case CmdRequireUnlock: _actions.ToggleRequireUnlock(); break;
-            case CmdStartup: _actions.ToggleStartWithWindows(); break;
+            case CmdPrivacy: Program.OpenLink("https://github.com/benjamin-di/otp-clipboard/blob/main/PRIVACY.md"); break;
+            case CmdSupport: Program.OpenLink("https://github.com/benjamin-di/otp-clipboard/blob/main/docs/windows.md"); break;
             case CmdPauseResume: _actions.TogglePause(); break;
             case CmdExit: _actions.Exit(); break;
         }
@@ -612,6 +574,9 @@ internal sealed class DesktopIntegration : IDisposable
                     AddTrayIcon();
                     return IntPtr.Zero;
                 }
+                // WM_POWERBROADCAST / PBT_APMRESUMEAUTOMATIC
+                if (message == 0x0218 && wp.ToUInt64() == 18)
+                    RefreshRequested?.Invoke();
                 if (message == WM_WTSSESSION_CHANGE)
                 {
                     uint change = unchecked((uint)wp.ToUInt64());
@@ -852,6 +817,7 @@ internal sealed class DesktopIntegration : IDisposable
     private void DismissCore()
     {
         _cardGeneration++;
+        if (_visible && _locked) CardDismissed?.Invoke();
         _visible = false;
         _locked = false;
         _verifying = false;

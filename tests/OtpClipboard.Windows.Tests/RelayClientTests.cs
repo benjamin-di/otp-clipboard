@@ -130,7 +130,13 @@ public class RelayClientTests
 
                 Task testWork = Task.Run(async () =>
                 {
-                    await monitor.SetAllowLocalBridgePipeAsync(true);
+                    dispatcher.Send(_ =>
+                    {
+                        monitor.Preferences.ConsentConfirmed = true;
+                        monitor.Preferences.WatchPhone = false;
+                        monitor.Preferences.AllowLocalBridgePipe = true;
+                        monitor.RefreshAccess();
+                    }, null);
                     Assert.True(monitor.IsLocalBridgeRunning);
 
                     const string expectedToken = "relay-read-token-e2e";

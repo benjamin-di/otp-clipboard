@@ -20,6 +20,7 @@ public sealed class ClipboardService : IDisposable
     private readonly SynchronizationContext _uiContext;
     private CancellationTokenSource? _autoClearCts;
     private uint _ownedSequenceNumber;
+    internal uint OwnedSequenceNumber => _ownedSequenceNumber;
     private bool _disposed;
 
     public bool LastCopyDisallowedHistory { get; private set; }
@@ -38,9 +39,11 @@ public sealed class ClipboardService : IDisposable
         string code,
         bool autoClearAfterDelay,
         CancellationToken cancellation = default,
-        Action<long>? onWritten = null)
+        Action<long>? onWritten = null,
+        Func<bool>? stillCurrent = null)
     {
         long writtenAt = 0;
+        uint sequence = Desktop.NativeMethods.GetClipboardSequenceNumber();
         Exception? lastFailure = null;
         for (int attempt = 0; attempt < Attempts; attempt++)
         {
@@ -56,6 +59,9 @@ public sealed class ClipboardService : IDisposable
                     IsAllowedInHistory = false,
                     IsRoamable = false,
                 };
+                if (cancellation.IsCancellationRequested || stillCurrent?.Invoke() == false ||
+                    sequence != Desktop.NativeMethods.GetClipboardSequenceNumber())
+                    return new(false, "Clipboard or permission changed.", null);
                 if (!Clipboard.SetContentWithOptions(package, options))
                 {
                     throw new InvalidOperationException("Windows rejected the clipboard content.");
@@ -90,6 +96,8 @@ public sealed class ClipboardService : IDisposable
         {
             try
             {
+                if (cancellation.IsCancellationRequested || writtenAt == 0 ||
+                    _ownedSequenceNumber != Desktop.NativeMethods.GetClipboardSequenceNumber()) break;
                 Clipboard.Flush();
                 flushWarning = null;
                 break;
@@ -122,8 +130,9 @@ public sealed class ClipboardService : IDisposable
             if (_disposed) return;
             BackgroundWork.Run("Clear clipboard on lock", async () =>
             {
+                uint clearing = _ownedSequenceNumber;
                 bool confirmedGone = await TryClearIfUnchangedAsync(expectedCode, CancellationToken.None, notifyElapsed: false);
-                if (confirmedGone)
+                if (confirmedGone && clearing == _ownedSequenceNumber)
                     CancelPendingAutoClear();
             });
         }

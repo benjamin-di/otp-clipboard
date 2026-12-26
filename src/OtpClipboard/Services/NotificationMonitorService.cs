@@ -26,15 +26,15 @@ public sealed class NotificationMonitorService : IDisposable
     public static readonly TimeSpan BridgeDedupeWindow = TimeSpan.FromSeconds(60);
     public static readonly TimeSpan OutlookDedupeWindow = TimeSpan.FromMinutes(2);
 
-    private readonly UserNotificationListener _listener = UserNotificationListener.Current;
+    private readonly INotificationFeed _listener;
     private readonly ClipboardService _clipboard;
+    private readonly Func<uint> _clipboardSequence;
     private readonly SynchronizationContext _uiContext;
     private readonly string _localBridgePipeName;
     private readonly object _bridgeGate = new();
     private readonly object _unlockLeaseGate = new();
     private long _unlockLeaseExpiresAt;
     private int _unlockLeaseUsesRemaining;
-    private readonly CancellationTokenSource _shutdown = new();
     private readonly HashSet<uint> _seen = [];
     private readonly Queue<uint> _seenOrder = new();
     private readonly object _fallbackGate = new();
@@ -43,7 +43,7 @@ public sealed class NotificationMonitorService : IDisposable
     private readonly SemaphoreSlim _outlookReadGate = new(1, 1);
     private readonly ILocalOutlookReader _outlookReader;
     private readonly bool _ownsOutlookReader;
-    private RecentCodeDeduplicator _recentCodes = new();
+    private readonly RecentCodeDeduplicator _recentCodes = new();
     private LocalBridgePipeServer? _localBridgeServer;
     private FileSystemWatcher? _wpnWatcher;
     private Timer? _fallbackTimer;
@@ -70,7 +70,7 @@ public sealed class NotificationMonitorService : IDisposable
         internal readonly PhoneLinkCardHistory Cards;
         internal OutlookEmailHistory OutlookEmails;
         internal readonly RecentCodeDeduplicator RecentCodes;
-        internal readonly Queue<(UserNotification Notification, long EventAt)> Pending = new();
+        internal readonly Queue<(UserNotification Notification, long EventAt, uint Sequence)> Pending = new();
         internal readonly CancellationTokenSource Stop = new();
         internal readonly CancellationToken Token;
         internal bool Processing;
@@ -83,8 +83,10 @@ public sealed class NotificationMonitorService : IDisposable
         internal string RescanOutlookTrigger = "Outlook-Toast";
         internal int RescanMaxCards = PhoneLinkNotificationReader.DefaultMaxCards;
 
-        internal MonitoringSession(RecentCodeDeduplicator recentCodes)
+        internal readonly bool Windows;
+        internal MonitoringSession(RecentCodeDeduplicator recentCodes, bool windows)
         {
+            Windows = windows;
             Cards = new(StartedAt);
             OutlookEmails = new(StartedAt);
             RecentCodes = recentCodes;
@@ -104,8 +106,11 @@ public sealed class NotificationMonitorService : IDisposable
         SynchronizationContext uiContext,
         ClipboardService clipboard,
         string? localBridgePipeName,
-        ILocalOutlookReader? outlookReader)
+        ILocalOutlookReader? outlookReader,
+        INotificationFeed? listener = null, Func<uint>? clipboardSequence = null)
     {
+        _listener = listener ?? new NotificationFeed();
+        _clipboardSequence = clipboardSequence ?? Desktop.NativeMethods.GetClipboardSequenceNumber;
         _uiContext = uiContext ?? throw new ArgumentNullException(nameof(uiContext));
         _clipboard = clipboard ?? throw new ArgumentNullException(nameof(clipboard));
         _localBridgePipeName = string.IsNullOrWhiteSpace(localBridgePipeName)
@@ -191,98 +196,103 @@ public sealed class NotificationMonitorService : IDisposable
         }
     }
 
+    private bool _saving;
+    private bool _saveFailed;
+    private Timer? _permissionTimer;
+    private long _lastEventAt;
+    private PendingApproval? _pending;
+    private sealed record PendingApproval(NotificationCode Candidate, MonitoringSession Owner, bool Bridge);
+    private bool _lastBridge;
+    public event Action? Invalidated;
+    public bool CanScan => _session?.Windows == true;
+    public bool SaveFailed => _saveFailed;
+    public bool NeedsAccess => Preferences.ConsentConfirmed && Preferences.NeedsNotificationAccess &&
+        AccessStatus != UserNotificationListenerAccessStatus.Allowed;
+
     public async Task InitializeAsync()
     {
-        try
-        {
-            Preferences = await AppPreferences.LoadAsync();
-        }
+        try { Preferences = await AppPreferences.LoadAsync(); }
         catch (Exception ex)
         {
             BackgroundWork.Report("Load preferences", ex);
             Preferences = new AppPreferences();
         }
+        RefreshAccess();
+    }
 
-        var status = AccessStatus;
-        if (status == UserNotificationListenerAccessStatus.Unspecified)
+    // All transitions run on the UI dispatcher. A save is a barrier: old work
+    // is cancelled before disk I/O and no provider starts on a failed write.
+    internal async Task ApplyAsync(AppPreferences next, Func<AppPreferences, Task>? persist = null)
+    {
+        if (_saving || _disposed) throw new InvalidOperationException("Settings are unavailable.");
+        if (!next.ConsentConfirmed || (!Preferences.ConsentConfirmed &&
+            !next.NeedsNotificationAccess && !next.AllowLocalBridgePipe))
+            throw new InvalidOperationException("Choose a source to finish setup.");
+
+        _saving = true;
+        StopMonitoring();
+        SyncLocalBridgeServer();
+        try
         {
             try
             {
-                status = await _listener.RequestAccessAsync();
+                await (persist is null ? next.SaveAsync() : persist(next));
+                Preferences = next;
+                _saveFailed = false;
             }
             catch (Exception ex)
             {
-                BackgroundWork.Report("Request notification access", ex);
+                _saveFailed = true;
+                BackgroundWork.Report("Save preferences", ex);
+                throw new InvalidOperationException("Monitoring stopped. Could not save. Retry or revoke notification access in Windows settings. Previous choices may return after restart.");
+            }
+
+            if (!_disposed && !_sessionLocked && next.NeedsNotificationAccess &&
+                AccessStatus == UserNotificationListenerAccessStatus.Unspecified)
+            {
+                try { await _listener.RequestAccessAsync(); }
+                catch (Exception ex) { BackgroundWork.Report("Request notification access", ex); }
             }
         }
-
-        SyncLocalBridgeServer();
-        RefreshAccess();
+        finally
+        {
+            _saving = false;
+            RefreshAccess();
+        }
     }
 
     public void RefreshAccess()
     {
-        if (_disposed) return;
-        var status = AccessStatus;
-        if (status == UserNotificationListenerAccessStatus.Allowed)
-        {
-            if (_sessionLocked)
-            {
-                StopMonitoring();
-                LastStatusText = "Locked";
-            }
-            else if (!_pausedByUser)
-            {
-                StartMonitoring();
-                LastStatusText = Preferences.PhoneLinkOnly
-                    ? (Preferences.WatchLocalOutlook ? "Listening (Phone Bridges + Outlook)" : "Listening (Phone Bridges)")
-                    : "Listening (All Apps)";
-            }
-            else
-            {
-                StopMonitoring();
-                LastStatusText = "Paused";
-            }
-        }
-        else
-        {
+        if (_disposed || _saving) return;
+        bool ready = Preferences.ConsentConfirmed && !_saveFailed;
+        bool active = ready && !_pausedByUser && !_sessionLocked;
+        bool windows = active && Preferences.NeedsNotificationAccess && !NeedsAccess;
+        bool bridge = active && Preferences.AllowLocalBridgePipe;
+        if (_session is { } old && (old.Windows != windows || !active || (!windows && !bridge)))
             StopMonitoring();
-            LastStatusText = status == UserNotificationListenerAccessStatus.Denied
-                ? "Notification Access Denied"
-                : "Notification Access Required";
-        }
+        SyncLocalBridgeServer();
+        if (windows || bridge) StartMonitoring(windows);
 
+        LastStatusText = _saveFailed ? "Save failed. Monitoring stopped. Retry in Settings."
+            : !ready ? "Choose your sources to begin."
+            : _sessionLocked ? "Locked"
+            : _pausedByUser ? "Paused"
+            : bridge && !IsLocalBridgeRunning ? "Local bridge unavailable. Check Settings."
+            : !windows && Preferences.NeedsNotificationAccess
+                ? bridge ? "Only the bridge is active." : "Notification monitoring stopped."
+            : !windows && !bridge ? "All sources are off."
+            : "Listening. Use the tray icon to pause or change settings.";
         RaiseStateChanged();
     }
 
-    public async Task<UserNotificationListenerAccessStatus> RequestAccessAsync()
+    private bool CanRead(MonitoringSession session)
     {
-        UserNotificationListenerAccessStatus status;
-        try
-        {
-            status = await _listener.RequestAccessAsync();
-        }
-        catch (Exception ex)
-        {
-            BackgroundWork.Report("Request notification access", ex);
-            status = AccessStatus;
-        }
-
-        if (status == UserNotificationListenerAccessStatus.Denied)
-        {
-            // Open Windows Privacy > Notifications settings so the user can re-enable access.
-            try
-            {
-                Process.Start(new ProcessStartInfo("ms-settings:privacy-notifications")
-                {
-                    UseShellExecute = true,
-                });
-            }
-            catch (Exception ex) { BackgroundWork.Report("Open notification settings", ex); }
-        }
-
+        if (session != _session || !session.Windows || session.Token.IsCancellationRequested ||
+            _disposed || _saving || _saveFailed || _pausedByUser || _sessionLocked) return false;
+        if (AccessStatus == UserNotificationListenerAccessStatus.Allowed) return true;
+        StopMonitoring();
         RefreshAccess();
-        return status;
+        return false;
     }
 
     public void TogglePause()
@@ -293,18 +303,17 @@ public sealed class NotificationMonitorService : IDisposable
 
     public void SetSessionLocked(bool locked)
     {
-        if (_disposed || _sessionLocked == locked) return;
-        _sessionLocked = locked;
-        if (locked)
+        if (_disposed) return;
+        // A rapid unlock must never overtake the lock's invalidation.
+        void ApplyLock()
         {
-            RevokeUnlockLease();
-            string? previousCode = LastCopiedCode;
-            LastCopiedCode = null;
-            _clipboard.ClearNowIfMatches(previousCode);
+            if (_disposed) return;
+            _sessionLocked = locked;
+            if (locked) StopMonitoring();
+            RefreshAccess();
         }
-
-        if (SynchronizationContext.Current == _uiContext) RefreshAccess();
-        else _uiContext.Post(_ => { if (!_disposed) RefreshAccess(); }, null);
+        if (SynchronizationContext.Current == _uiContext) ApplyLock();
+        else _uiContext.Send(_ => ApplyLock(), null);
     }
 
     private void OnClipboardAutoClearElapsed(string clearedCode)
@@ -317,77 +326,17 @@ public sealed class NotificationMonitorService : IDisposable
         }
     }
 
-    public async Task SetPhoneLinkOnlyAsync(bool value)
-    {
-        Preferences.PhoneLinkOnly = value;
-        await SavePreferencesQuietlyAsync();
-        RefreshAccess();
-    }
+    internal void DiscardApproval() => _pending = null;
 
-    public async Task SetShowPopupAsync(bool value)
+    internal Task<bool> CommitUnlockedCodeAsync(string code, string source, Func<bool> currentCard)
     {
-        Preferences.ShowPopup = value;
-        await SavePreferencesQuietlyAsync();
-        RaiseStateChanged();
-    }
-
-    public async Task SetAutoClearClipboardAsync(bool value)
-    {
-        Preferences.AutoClearClipboard = value;
-        if (!value) _clipboard.CancelPendingAutoClear();
-        await SavePreferencesQuietlyAsync();
-        RaiseStateChanged();
-    }
-
-    public async Task SetAllowLocalBridgePipeAsync(bool value)
-    {
-        Preferences.AllowLocalBridgePipe = value;
-        SyncLocalBridgeServer();
-        await SavePreferencesQuietlyAsync();
-        RaiseStateChanged();
-    }
-
-    public async Task SetRequireUnlockAsync(bool value)
-    {
-        Preferences.RequireUnlock = value;
-        await SavePreferencesQuietlyAsync();
-        RaiseStateChanged();
-    }
-
-    public async Task SetWatchLocalOutlookAsync(bool value)
-    {
-        bool changed = Preferences.WatchLocalOutlook != value;
-        Preferences.WatchLocalOutlook = value;
-        var session = _session;
-        if (session is not null && changed)
-        {
-            if (value)
-            {
-                // Reset baseline on re-enable so emails received while disabled are not copied.
-                session.OutlookEmails = new OutlookEmailHistory(DateTimeOffset.Now);
-                StartOutlookMonitoring(session);
-            }
-            else
-            {
-                StopOutlookMonitoring();
-            }
-        }
-        await SavePreferencesQuietlyAsync();
-        RefreshAccess();
-    }
-
-    public Task<bool> CommitUnlockedCodeAsync(string code, string source, CancellationToken cancellation = default)
-    {
-        if (_disposed || _sessionLocked || string.IsNullOrEmpty(code))
+        var pending = _pending;
+        if (pending is null || pending.Owner != _session || !currentCard() ||
+            pending.Candidate.Code != code || pending.Candidate.Source != source)
             return Task.FromResult(false);
-
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token, cancellation);
-        return CopyCodeAsync(
-            new NotificationCode(code, DateTimeOffset.Now, source),
-            showPopup: false,
-            linked.Token,
-            trigger: "Unlocked",
-            bypassUnlockGate: true);
+        _pending = null;
+        return CopyCodeAsync(pending.Candidate, false, pending.Owner.Token, trigger: "Unlocked",
+            bridge: pending.Bridge, currentCard: currentCard);
     }
 
     public async Task<string> IngestFromLocalBridgeAsync(
@@ -399,10 +348,13 @@ public sealed class NotificationMonitorService : IDisposable
 
         if (_disposed) return LocalBridgeProtocol.ResponseRejected;
         if (IsPaused || _sessionLocked) return LocalBridgeProtocol.ResponsePaused;
+        var session = _session;
+        if (session is null || !Preferences.AllowLocalBridgePipe || cancellation.IsCancellationRequested)
+            return LocalBridgeProtocol.ResponseRejected;
 
         if (string.Equals(request.Action, LocalBridgeProtocol.ActionUnlock, StringComparison.OrdinalIgnoreCase))
         {
-            return TryGrantUnlockLease(request.UnlockToken, request.UnlockTtlSeconds)
+            return TryGrantUnlockLease(session, request.UnlockToken, request.UnlockTtlSeconds)
                 ? LocalBridgeProtocol.ResponseOk
                 : LocalBridgeProtocol.ResponseRejected;
         }
@@ -424,19 +376,20 @@ public sealed class NotificationMonitorService : IDisposable
             return LocalBridgeProtocol.ResponseRejected;
         }
 
+        uint sequence = _clipboardSequence();
         RecentCodeDeduplicator dedupe = _recentCodes;
         TimeSpan now = Stopwatch.GetElapsedTime(0);
         if (!dedupe.TryClaim(code, now, out long claimId, BridgeDedupeWindow))
             return LocalBridgeProtocol.ResponseDuplicate;
 
         string sourceLabel = $"{LocalBridgeProtocol.NormalizeSource(request.Source)} (Bridge)";
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token, cancellation);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(session.Token, cancellation);
         bool copied = await CopyCodeAsync(
             new NotificationCode(code, DateTimeOffset.Now, sourceLabel),
             showPopup: true,
             linked.Token,
             eventAt,
-            trigger: "Bridge").ConfigureAwait(false);
+            trigger: "Bridge", bridge: true, expectedSequence: sequence).ConfigureAwait(false);
 
         if (!copied)
         {
@@ -451,7 +404,7 @@ public sealed class NotificationMonitorService : IDisposable
     {
         lock (_bridgeGate)
         {
-            if (_disposed || !Preferences.AllowLocalBridgePipe)
+            if (_disposed || _saving || _saveFailed || !Preferences.ConsentConfirmed || !Preferences.AllowLocalBridgePipe)
             {
                 StopLocalBridgeServerLocked();
                 return;
@@ -485,27 +438,30 @@ public sealed class NotificationMonitorService : IDisposable
     public async Task ScanCurrentNotificationsAsync()
     {
         if (_disposed || _manualScanRunning || _sessionLocked) return;
+        RefreshAccess();
+        if (_session is not { Windows: true } session || !CanRead(session)) return;
         long scanAt = Stopwatch.GetTimestamp();
+        uint sequence = _clipboardSequence();
         _manualScanRunning = true;
         try
         {
-            if (AccessStatus != UserNotificationListenerAccessStatus.Allowed)
+            bool unavailable = false;
+            NotificationCode? newest = null;
+            if (Preferences.WatchPhone)
             {
-                await RequestAccessAsync();
-                if (AccessStatus != UserNotificationListenerAccessStatus.Allowed) return;
+                var phoneLink = await ReadPhoneLinkAsync(session.Token);
+                if (!CanRead(session)) return;
+                unavailable = phoneLink.Cards is null;
+                if (phoneLink.Cards is { } rows)
+                    newest = NotificationCode.NewestVisible(rows, CultureInfo.CurrentCulture);
             }
-
-            var phoneLink = await ReadPhoneLinkAsync(_shutdown.Token);
-            if (_disposed) return;
-            var rows = phoneLink.Cards;
-            bool unavailable = rows is null;
-            var newest = rows is null ? null : NotificationCode.NewestVisible(rows, CultureInfo.CurrentCulture);
 
             try
             {
-                var notifications = await _listener.GetNotificationsAsync(NotificationKinds.Toast);
+                var notifications = await _listener.GetToastsAsync();
                 foreach (var notification in notifications.OrderByDescending(n => n.CreationTime))
                 {
+                    if (!CanRead(session)) return;
                     newest = NotificationCode.Newest(newest, ReadCode(notification));
                 }
             }
@@ -515,6 +471,7 @@ public sealed class NotificationMonitorService : IDisposable
                 unavailable = true;
             }
 
+            if (!CanRead(session)) return;
             if (Preferences.WatchLocalOutlook)
             {
                 DateTimeOffset now = DateTimeOffset.Now;
@@ -522,19 +479,25 @@ public sealed class NotificationMonitorService : IDisposable
                     now - OutlookEmailHistory.DefaultManualScanMaxAge,
                     ClassicOutlookReader.DefaultMaxItemsPerInbox,
                     isSeen: null,
-                    _shutdown.Token);
-                if (_disposed) return;
+                    session.Token);
+                if (!CanRead(session)) return;
                 newest = NotificationCode.Newest(
                     newest,
                     OutlookEmailHistory.NewestVisible(outlookRead.Messages, now));
             }
 
-            if (_disposed || AccessStatus != UserNotificationListenerAccessStatus.Allowed) return;
-            if (newest is null)
+            if (!CanRead(session)) return;
+            if (sequence != _clipboardSequence())
+                LastStatusText = "The clipboard changed during the scan. Nothing copied.";
+            else if (newest is null)
                 LastStatusText = unavailable ? "Scan incomplete. Try again." : "No verification code found";
             else
-                LastStatusText = await CopyCodeAsync(newest, showPopup: true, _shutdown.Token, scanAt, "Manual")
-                    ? "Verification code copied" : "Clipboard busy. Try again.";
+            {
+                bool handled = await CopyCodeAsync(newest, true, session.Token, scanAt, "Manual");
+                if (!CanRead(session)) return;
+                if (!handled) LastStatusText = "Scan ended without copying.";
+                else if (_pending is null) LastStatusText = "Verification code copied";
+            }
             RaiseStateChanged();
         }
         finally { _manualScanRunning = false; }
@@ -542,33 +505,41 @@ public sealed class NotificationMonitorService : IDisposable
 
     public async Task<bool> RecopyLastAsync()
     {
-        if (_sessionLocked || string.IsNullOrEmpty(LastCopiedCode)) return false;
+        if (_session is not { } session || _sessionLocked || string.IsNullOrEmpty(LastCopiedCode)) return false;
 
         string code = LastCopiedCode;
         return await CopyCodeAsync(
             new NotificationCode(code, null, _lastSource, _lastBypassUnlockGate),
             showPopup: true,
-            _shutdown.Token,
-            trigger: "Manual");
+            session.Token,
+            trigger: "Manual", bridge: _lastBridge);
     }
 
-    private void StartMonitoring()
+    private void StartMonitoring(bool windows)
     {
         if (_session is not null || _disposed) return;
-        var session = new MonitoringSession(_recentCodes);
+        var session = new MonitoringSession(_recentCodes, windows);
         _session = session;
+        if (!windows) return;
+        _permissionTimer = new Timer(_ => _uiContext.Post(_ =>
+        {
+            if (session == _session && NeedsAccess) RefreshAccess();
+        }, null), null, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2));
         try
         {
-            _listener.NotificationChanged += OnNotificationChanged;
+            _listener.Subscribe(id => OnNotificationChanged(session, id));
             _notificationSubscribed = true;
         }
         catch (Exception ex) { BackgroundWork.Report("Subscribe to notifications", ex); }
-        StartWpnWatcher(session);
-        StartUiaWatcher(session);
-        StartUiaPollTimer(session);
-        if (Preferences.WatchLocalOutlook)
+        StartToastRetry(session);
+        if (Preferences.WatchPhone)
+        {
+            StartUiaWatcher(session);
+            StartUiaPollTimer(session);
+            BackgroundWork.Run("Seed Phone Link cards", () => ScanAsync(session, seedOnly: true, trigger: "UIA-Seed"));
+        }
+        if (Preferences.WatchLocalOutlook && CanRead(session))
             StartOutlookMonitoring(session);
-        BackgroundWork.Run("Seed Phone Link cards", () => ScanAsync(session, seedOnly: true, trigger: "UIA-Seed"));
     }
 
     private void StopMonitoring()
@@ -576,6 +547,20 @@ public sealed class NotificationMonitorService : IDisposable
         var session = _session;
         if (session is null) return;
         _session = null;
+        session.Stop.Cancel();
+        _permissionTimer?.Dispose();
+        _permissionTimer = null;
+        RevokeUnlockLease();
+        _pending = null;
+        string? previous = LastCopiedCode;
+        LastCopiedCode = null;
+        if (!_disposed)
+        {
+            Invalidated?.Invoke();
+            _clipboard.ClearNowIfMatches(previous);
+        }
+        _seen.Clear();
+        _seenOrder.Clear();
         StopOutlookMonitoring();
         StopUiaPollTimer();
         StopUiaWatcher();
@@ -583,10 +568,9 @@ public sealed class NotificationMonitorService : IDisposable
         if (_notificationSubscribed)
         {
             _notificationSubscribed = false;
-            try { _listener.NotificationChanged -= OnNotificationChanged; }
+            try { _listener.Unsubscribe(); }
             catch (Exception ex) { BackgroundWork.Report("Unsubscribe notifications", ex); }
         }
-        session.Stop.Cancel();
         session.Stop.Dispose();
         session.Pending.Clear();
     }
@@ -647,7 +631,8 @@ public sealed class NotificationMonitorService : IDisposable
     private async Task PollPhoneLinkOnceAsync(MonitoringSession session, long pollAt)
     {
         if (session != _session || _disposed) return;
-        if (session.Scanning || AccessStatus != UserNotificationListenerAccessStatus.Allowed)
+        if (!CanRead(session) || !Preferences.WatchPhone) return;
+        if (session.Scanning)
         {
             ScheduleNextUiaPoll(session, readSucceeded: true, phoneLinkRunning: true);
             return;
@@ -740,7 +725,7 @@ public sealed class NotificationMonitorService : IDisposable
         }
     }
 
-    private void StartWpnWatcher(MonitoringSession session)
+    private void StartToastRetry(MonitoringSession session)
     {
         lock (_fallbackGate)
         {
@@ -759,6 +744,7 @@ public sealed class NotificationMonitorService : IDisposable
                     _uiContext.Post(_ => BackgroundWork.Run("Notification scan",
                         () => ScanAsync(session, eventAt: eventAt, trigger: "UIA-WPN")), null);
                 });
+                if (!Preferences.WatchPhone) return;
                 string wpnDir = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "Microsoft", "Windows", "Notifications");
@@ -859,8 +845,10 @@ public sealed class NotificationMonitorService : IDisposable
                 session.RescanPhoneLinkAt = 0;
                 session.RescanToastsAt = 0;
                 session.RescanMaxCards = PhoneLinkNotificationReader.DefaultMaxCards;
-                if (AccessStatus != UserNotificationListenerAccessStatus.Allowed) return;
-                var cards = ScanPhoneLinkAsync(session, phoneLinkAt, currentTrigger, currentMaxCards);
+                if (!CanRead(session)) return;
+                Task cards = Preferences.WatchPhone
+                    ? ScanPhoneLinkAsync(session, phoneLinkAt, currentTrigger, currentMaxCards)
+                    : Task.CompletedTask;
                 var toasts = toastsAt != 0 ? ScanToastsAsync(session, toastsAt) : Task.CompletedTask;
                 try { await Task.WhenAll(cards, toasts); }
                 catch (Exception ex) { BackgroundWork.Report("Notification scan", ex); }
@@ -877,12 +865,13 @@ public sealed class NotificationMonitorService : IDisposable
 
     private async Task<(bool ReadSucceeded, bool PhoneLinkRunning)> ScanPhoneLinkAsync(MonitoringSession session, long eventAt, string trigger, int maxCards)
     {
+        uint sequence = _clipboardSequence();
         var read = await ReadPhoneLinkAsync(session.Token, maxCards);
         var rows = read.Cards;
-        if (session != _session || AccessStatus != UserNotificationListenerAccessStatus.Allowed)
+        if (!CanRead(session) || !Preferences.WatchPhone)
             return (rows is not null, read.PhoneLinkRunning);
         var candidate = session.Cards.Observe(rows, CultureInfo.CurrentCulture);
-        if (candidate is not null)
+        if (candidate is not null && CanFinishAutomaticRead(sequence, eventAt))
             await TryCopyAutomaticCodeAsync(session, candidate, showPopup: true, eventAt, trigger);
         return (rows is not null, read.PhoneLinkRunning);
     }
@@ -896,9 +885,15 @@ public sealed class NotificationMonitorService : IDisposable
         try
         {
             await _phoneLinkReader.WaitAsync(deadline.Token);
+            var readToken = deadline.Token;
             var read = Task.Run(() =>
             {
-                try { return _phoneLinkUia.ReadCards(maxCards); }
+                try
+                {
+                    if (deadline.IsCancellationRequested || !Preferences.WatchPhone ||
+                        AccessStatus != UserNotificationListenerAccessStatus.Allowed) return new PhoneLinkReadResult(null, false);
+                    return _phoneLinkUia.ReadCards(maxCards, readToken);
+                }
                 catch (Exception ex) { BackgroundWork.Report("Read Phone Link cards", ex); return new PhoneLinkReadResult(null, PhoneLinkRunning: false); }
                 finally { _phoneLinkReader.Release(); }
             });
@@ -907,28 +902,36 @@ public sealed class NotificationMonitorService : IDisposable
         catch (OperationCanceledException) { return new PhoneLinkReadResult(null, PhoneLinkRunning: true); }
     }
 
+    // A fallback batch is ordered oldest first. An earlier item in that
+    // batch can advance the sequence. An external replacement always wins.
+    internal static bool CanFinishAutomaticRead(uint start, uint current, uint owned, long eventAt, long lastAccepted) =>
+        eventAt >= lastAccepted && (current == start || (owned != 0 && current == owned));
+
+    private bool CanFinishAutomaticRead(uint start, long eventAt) =>
+        CanFinishAutomaticRead(start, _clipboardSequence(), _clipboard.OwnedSequenceNumber, eventAt, _lastEventAt);
+
     private async Task ScanToastsAsync(MonitoringSession session, long eventAt)
     {
-        var notifications = await _listener.GetNotificationsAsync(NotificationKinds.Toast);
+        if (!CanRead(session)) return;
+        uint sequence = _clipboardSequence();
+        var notifications = await _listener.GetToastsAsync();
         foreach (var notification in notifications.OrderBy(n => n.CreationTime))
-            await QueueNotificationAsync(session, notification, eventAt);
+            await QueueNotificationAsync(session, notification, eventAt, sequence);
     }
 
-    private void OnNotificationChanged(UserNotificationListener sender, UserNotificationChangedEventArgs args)
+    private void OnNotificationChanged(MonitoringSession session, uint id)
     {
-        var session = _session;
-        if (args.ChangeKind != UserNotificationChangedKind.Added || session is null) return;
         long eventAt = Stopwatch.GetTimestamp();
-        uint id = args.UserNotificationId;
+        uint sequence = _clipboardSequence();
         _uiContext.Post(_ => BackgroundWork.Run("Notification delivery", async () =>
         {
-            if (session != _session || _seen.Contains(id)) return;
+            if (!CanRead(session) || _seen.Contains(id)) return;
             try
             {
                 var notification = _listener.GetNotification(id);
                 if (notification is not null)
                 {
-                    await QueueNotificationAsync(session, notification, eventAt);
+                    await QueueNotificationAsync(session, notification, eventAt, sequence);
                     return;
                 }
             }
@@ -942,20 +945,21 @@ public sealed class NotificationMonitorService : IDisposable
         }), null);
     }
 
-    private async Task QueueNotificationAsync(MonitoringSession session, UserNotification notification, long eventAt)
+    private async Task QueueNotificationAsync(MonitoringSession session, UserNotification notification, long eventAt, uint sequence)
     {
-        if (session != _session || notification.CreationTime < session.StartedAt ||
+        if (!CanRead(session) || notification.CreationTime < session.StartedAt ||
             !RememberNotification(notification.Id)) return;
         if (session.Pending.Count >= PendingCapacity) session.Pending.Dequeue();
-        session.Pending.Enqueue((notification, eventAt));
+        session.Pending.Enqueue((notification, eventAt, sequence));
         if (session.Processing) return;
         session.Processing = true;
         try
         {
-            while (session == _session && session.Pending.TryDequeue(out var next))
+            while (CanRead(session) && session.Pending.TryDequeue(out var next))
             {
                 try
                 {
+                    if (!CanFinishAutomaticRead(next.Sequence, next.EventAt)) continue;
                     var candidate = ReadCode(next.Notification, out bool isLocalOutlook);
                     if (candidate is not null)
                     {
@@ -974,6 +978,9 @@ public sealed class NotificationMonitorService : IDisposable
         finally { session.Processing = false; }
     }
 
+    internal static bool SourceEnabled(AppPreferences prefs, bool phone, bool localOutlook) =>
+        prefs.ConsentConfirmed && (phone ? prefs.WatchPhone : localOutlook ? prefs.WatchLocalOutlook : prefs.WatchOtherApps);
+
     private NotificationCode? ReadCode(UserNotification notification) =>
         ReadCode(notification, out _);
 
@@ -984,7 +991,7 @@ public sealed class NotificationMonitorService : IDisposable
 
         string? bridge = NotificationSource.MatchPhoneBridge(family, appId);
         isLocalOutlook = bridge is null && NotificationSource.IsLocalOutlook(family, appId);
-        if (Preferences.PhoneLinkOnly && bridge is null && !(isLocalOutlook && Preferences.WatchLocalOutlook))
+        if (!SourceEnabled(Preferences, bridge is not null, isLocalOutlook))
             return null;
 
         string body = ReadText(notification);
@@ -1103,9 +1110,10 @@ public sealed class NotificationMonitorService : IDisposable
             do
             {
                 session.RescanOutlookAt = 0;
-                if (session != _session || _disposed || !Preferences.WatchLocalOutlook)
+                if (!CanRead(session) || !Preferences.WatchLocalOutlook)
                     return false;
 
+                uint sequence = _clipboardSequence();
                 OutlookEmailHistory history = session.OutlookEmails;
                 DateTimeOffset now = DateTimeOffset.Now;
                 DateTimeOffset minReceivedAt = history.ComputeMinReceivedAt(now);
@@ -1115,11 +1123,11 @@ public sealed class NotificationMonitorService : IDisposable
                     history.IsSeen,
                     session.Token);
                 lastAvailable = read.Messages is not null;
-                if (session != _session || _disposed || !Preferences.WatchLocalOutlook)
+                if (!CanRead(session) || !Preferences.WatchLocalOutlook)
                     return false;
 
                 var candidate = history.Observe(read.Messages, DateTimeOffset.Now);
-                if (candidate is not null)
+                if (candidate is not null && CanFinishAutomaticRead(sequence, currentAt))
                     await TryCopyAutomaticCodeAsync(session, candidate, showPopup: true, currentAt, currentTrigger);
 
                 currentAt = session.RescanOutlookAt;
@@ -1150,6 +1158,12 @@ public sealed class NotificationMonitorService : IDisposable
             Task<OutlookReadResult> readTask;
             try
             {
+                if (deadline.IsCancellationRequested || !Preferences.WatchLocalOutlook ||
+                    AccessStatus != UserNotificationListenerAccessStatus.Allowed)
+                {
+                    _outlookReadGate.Release();
+                    return new OutlookReadResult(null, false);
+                }
                 readTask = _outlookReader.ReadRecentInboxAsync(minReceivedAt, maxItemsPerInbox, isSeen, deadline.Token);
             }
             catch
@@ -1177,14 +1191,15 @@ public sealed class NotificationMonitorService : IDisposable
         }
     }
 
-    internal Task<bool> CopyCandidateForTestAsync(
+    internal async Task<bool> CopyCandidateForTestAsync(
         NotificationCode candidate,
         bool showPopup = true,
         string trigger = "Test",
         CancellationToken cancellation = default)
     {
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token, cancellation);
-        return CopyCodeAsync(candidate, showPopup, linked.Token, trigger: trigger);
+        if (_session is not { } session) return false;
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(session.Token, cancellation);
+        return await CopyCodeAsync(candidate, showPopup, linked.Token, trigger: trigger);
     }
 
     private async Task TryCopyAutomaticCodeAsync(MonitoringSession session, NotificationCode candidate, bool showPopup, long eventAt, string trigger)
@@ -1206,23 +1221,24 @@ public sealed class NotificationMonitorService : IDisposable
         CancellationToken token,
         long eventAt = 0,
         string trigger = "Toast",
-        bool bypassUnlockGate = false)
+        bool bridge = false,
+        Func<bool>? currentCard = null, uint? expectedSequence = null)
     {
         // Both WinRT Clipboard and Win32 DesktopIntegration require the STA UI context.
         if (SynchronizationContext.Current == _uiContext)
-            return CopyCodeOnUiThreadAsync(candidate, showPopup, token, eventAt, trigger, bypassUnlockGate);
+            return CopyCodeOnUiThreadAsync(candidate, showPopup, token, eventAt, trigger, bridge, currentCard, expectedSequence);
 
         var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         _uiContext.Post(_ => BackgroundWork.Run("Copy verification code", async () =>
         {
-            try { tcs.TrySetResult(await CopyCodeOnUiThreadAsync(candidate, showPopup, token, eventAt, trigger, bypassUnlockGate)); }
+            try { tcs.TrySetResult(await CopyCodeOnUiThreadAsync(candidate, showPopup, token, eventAt, trigger, bridge, currentCard, expectedSequence)); }
             catch (OperationCanceledException) { tcs.TrySetResult(false); }
             catch (Exception ex) { tcs.TrySetException(ex); }
         }), null);
         return tcs.Task;
     }
 
-    internal bool TryGrantUnlockLease(string? token, int? ttlSeconds)
+    private bool TryGrantUnlockLease(MonitoringSession session, string? token, int? ttlSeconds)
     {
         if (_disposed || _sessionLocked || !LocalBridgeProtocol.IsValidUnlockToken(token))
             return false;
@@ -1245,6 +1261,7 @@ public sealed class NotificationMonitorService : IDisposable
 
         lock (_unlockLeaseGate)
         {
+            if (session != _session || session.Token.IsCancellationRequested) return false;
             _unlockLeaseExpiresAt = expiresAt;
             _unlockLeaseUsesRemaining = 1;
         }
@@ -1286,10 +1303,25 @@ public sealed class NotificationMonitorService : IDisposable
         CancellationToken token,
         long eventAt,
         string trigger,
-        bool bypassUnlockGate)
+        bool bridge,
+        Func<bool>? currentCard, uint? expectedSequence)
     {
-        if (_disposed || _sessionLocked || token.IsCancellationRequested) return false;
-        bool skipUnlock = bypassUnlockGate || candidate.BypassUnlockGate;
+        var owner = _session;
+        if (owner is null || token.IsCancellationRequested) return false;
+        if (eventAt == 0) eventAt = Stopwatch.GetTimestamp();
+        bool Current() =>
+            !token.IsCancellationRequested && owner == _session && !_sessionLocked && !_pausedByUser &&
+            (!expectedSequence.HasValue || expectedSequence == _clipboardSequence()) &&
+            eventAt >= _lastEventAt && (currentCard?.Invoke() ?? true) &&
+            (bridge ? Preferences.AllowLocalBridgePipe : CanRead(owner));
+        if (!Current()) return false;
+        _lastEventAt = eventAt;
+        if (_pending is not null)
+        {
+            _pending = null;
+            Invalidated?.Invoke();
+        }
+        bool skipUnlock = currentCard is not null || candidate.BypassUnlockGate;
         if (Preferences.RequireUnlock && !skipUnlock)
         {
             if (TryConsumeUnlockLease())
@@ -1301,6 +1333,7 @@ public sealed class NotificationMonitorService : IDisposable
                 if (eventAt != 0) LastEventToClipboard = Stopwatch.GetElapsedTime(eventAt, Stopwatch.GetTimestamp());
                 LastCopyTrigger = trigger;
                 LastStatusText = "Unlock required";
+                _pending = new(candidate, owner, bridge);
                 RaiseLockedCodeReceived(candidate.Code, candidate.Source);
                 RaiseStateChanged();
                 return true;
@@ -1312,6 +1345,7 @@ public sealed class NotificationMonitorService : IDisposable
             if (eventAt != 0) LastEventToClipboard = Stopwatch.GetElapsedTime(eventAt, writtenAt);
             LastCopyTrigger = trigger;
             LastCopiedCode = candidate.Code;
+            _lastBridge = bridge;
             _lastSource = candidate.Source;
             _lastBypassUnlockGate = candidate.BypassUnlockGate;
             if (Preferences.ShowPopup && showPopup)
@@ -1325,7 +1359,7 @@ public sealed class NotificationMonitorService : IDisposable
                     : "Popup skipped (stale)";
             }
             RaiseStateChanged();
-        });
+        }, Current);
         if (_sessionLocked)
         {
             LastCopiedCode = null;
@@ -1404,12 +1438,6 @@ public sealed class NotificationMonitorService : IDisposable
             .Trim();
     }
 
-    private async Task SavePreferencesQuietlyAsync()
-    {
-        try { await Preferences.SaveAsync(); }
-        catch (Exception ex) { BackgroundWork.Report("Save preferences", ex); }
-    }
-
     private void RaiseStateChanged()
     {
         if (_disposed) return;
@@ -1430,7 +1458,5 @@ public sealed class NotificationMonitorService : IDisposable
         StopMonitoring();
         _phoneLinkUia.Dispose();
         if (_ownsOutlookReader) _outlookReader.Dispose();
-        try { _shutdown.Cancel(); } catch { }
-        _shutdown.Dispose();
     }
 }

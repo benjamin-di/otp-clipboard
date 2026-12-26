@@ -2,7 +2,7 @@
 
 **Paste verification codes on Windows without switching apps.**
 
-When a code arrives through Phone Link or Outlook, OTP Clipboard copies just the digits. Press **Ctrl+V** or click the floating card to type them into the field you’re already using. You can leave your phone in your pocket.
+Choose Phone Link, Outlook or both. When a verification code arrives, OTP Clipboard copies just the digits. Press **Ctrl+V** or click the floating card to type them into the field you’re already using. You can leave your phone in your pocket.
 
 [Install from source](#install-from-source) · [Supported sources](#supported-sources) · [Privacy](#privacy) · [Troubleshooting](docs/windows.md#troubleshooting)
 
@@ -16,15 +16,11 @@ It recognizes **4–8 digit codes** in English, German, French, Spanish, Portugu
 
 ## Install from source
 
-**Windows 10 (build 19041+) or Windows 11** · **.NET 8 SDK** · **Developer Mode**
+**Windows 10 (build 19041+) or Windows 11** · **.NET 10 SDK** · **Developer Mode**
 
-This is a source build. The install script still requires .NET 8, which [reached end of support on November 10, 2026](https://dotnet.microsoft.com/en-us/platform/support/policy/dotnet-core). There’s no packaged download yet.
+There’s no packaged download yet. The source build runs from the folder you extract.
 
-> **Before you grant access**
->
-> Local Outlook monitoring is on by default, even with **Phone Bridges Only** checked. It can read recent Classic Outlook email bodies and copy email codes without a Windows Hello prompt. For phone codes only, [set up without Outlook](docs/windows.md#phone-codes-only).
-
-1. Install the [.NET 8 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/8.0) and enable **Developer Mode** in Windows Settings.
+1. Install the [.NET 10 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) and enable **Developer Mode** in Windows Settings.
 2. [Download the source ZIP](https://github.com/benjamin-di/otp-clipboard/archive/refs/heads/main.zip) and extract it to a folder you’ll keep. Windows runs the app from there.
 3. Open PowerShell in the extracted folder containing `OtpClipboard.sln` and run this command.
 
@@ -32,7 +28,11 @@ This is a source build. The install script still requires .NET 8, which [reached
 .\scripts\install.ps1
 ```
 
-To use the defaults, choose **Allow** when Windows asks for notification access. Right-click the tray icon and choose **Test Popup Preview** to see a sample card without changing the clipboard. You can [try the card in Notepad](docs/windows.md#try-the-paste-card).
+Choose **Try a sample** to see `482910` in the setup window. This leaves your clipboard alone and works before granting access.
+
+**Phone notifications** is the only source selected initially. Choose **Continue**, then **Allow** when Windows asks for notification access. You can change sources from **Settings** in the tray or by opening OTP Clipboard again.
+
+> **Outlook on this PC** is off by default. Enabling it lets the app read recent Classic Outlook email bodies. Codes from local Outlook skip Windows Hello. [See what each source can read](docs/windows.md#permissions-and-defaults).
 
 [Update or uninstall](docs/windows.md#update-or-uninstall) · [Run tests](docs/windows.md#development)
 
@@ -52,7 +52,7 @@ To use the defaults, choose **Allow** when Windows asks for notification access.
 - The Windows app processes codes locally. Its settings file stores preferences and an optional unlock token hash. It leaves out codes and message text.
 - Copying replaces your current clipboard. The app requests exclusion from Windows clipboard history and sync. Other apps can still read the current clipboard.
 - By default, the app tries to clear the code after **60 seconds** if the clipboard is unchanged. Copying something else leaves that newer item alone.
-- **Require Unlock (Windows Hello)** is optional for phone codes. [Review permissions and defaults](docs/windows.md#permissions-and-defaults) before using a shared PC.
+- Optional **Windows Hello** approval keeps phone codes masked until you verify. [Read the privacy policy](PRIVACY.md) for exceptions and data retention.
 
 ## License and credits
 
