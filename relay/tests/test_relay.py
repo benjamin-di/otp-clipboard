@@ -758,6 +758,12 @@ def test_real_browser_auth_wiring_with_subpath(tmp_path: Path) -> None:
             assert "Sign in" in home.text
             assert "x-frame-options" in home.headers
 
+            # The relay renders its own login link. The return link is built
+            # by BrowserAuth, which already includes the public URL prefix.
+            failed = await client.get("/otp/connections/callback")
+            assert failed.status_code == 403
+            assert 'href="/otp/"' in failed.text
+
     _run(scenario())
 
 

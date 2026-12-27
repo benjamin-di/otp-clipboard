@@ -60,6 +60,6 @@ Register `<OTP_RELAY_PUBLIC_URL>/connections/callback` as an allowed redirect UR
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install -r requirements.in pytest httpx
-.venv/bin/pytest tests/test_relay.py
+.venv/bin/pip install -r tests/requirements.txt
+.venv/bin/python -m pytest -q tests
 ```
